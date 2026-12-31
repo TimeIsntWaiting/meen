@@ -13,6 +13,7 @@
 # ---------------------------------------------------
 
 import asyncio
+import logging
 import os
 import re
 import time
@@ -377,12 +378,25 @@ class SmartTelegramBot:
             return fallback_thumb
         return None
     
+    @staticmethod
+    def _telegram_peer(value: Union[int, str]) -> Union[int, str]:
+        """Telethon interprets numeric strings as phone numbers."""
+        peer = str(value).strip()
+        if re.fullmatch(r"-?[0-9]+", peer) and int(peer):
+            return int(peer)
+        if isinstance(value, str) and re.fullmatch(r"@?[a-zA-Z][a-zA-Z0-9_]*", peer):
+            return peer
+        raise ValueError("Expected a nonzero Telegram ID or username, not a phone number")
+
     def parse_target_chat(self, target: str) -> Tuple[int, Optional[int]]:
         """Parse chat ID and topic ID from target string"""
-        if '/' in target:
-            parts = target.split('/')
-            return int(parts[0]), int(parts[1])
-        return int(target), None
+        chat, separator, topic = str(target).strip().partition("/")
+        chat_id = int(self._telegram_peer(chat))
+        if not separator:
+            return chat_id, None
+        if not topic.isdecimal() or int(topic) <= 0:
+            raise ValueError("Expected a positive topic ID")
+        return chat_id, int(topic)
     
     async def process_user_caption(self, original_caption: str, user_id: int) -> str:
         """Process caption with user preferences"""
@@ -506,9 +520,11 @@ class SmartTelegramBot:
     async def upload_with_telethon(self, file_path: str, user_id: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None, edit_msg=None, orig_thumb: Optional[str] = None, video_meta: Optional[dict] = None):
         """Upload using Telethon (SpyLib) with enhanced features and original thumbnail/aspect ratio"""
         try:
+            user_id = int(self._telegram_peer(user_id))
+            target_chat_id = self._telegram_peer(target_chat_id)
             if edit_msg:
                 await edit_msg.delete()
-            
+
             progress_message = await gf.send_message(user_id, "**__ShuklaLib ⚡ Uploading...__**")
             html_caption = await self.caption_formatter.markdown_to_html(caption)
             
@@ -554,11 +570,6 @@ class SmartTelegramBot:
                     supports_streaming=True
                 ))
             
-            try:
-                log_chat_id = int(LOG_GROUP)
-            except (ValueError, TypeError):
-                log_chat_id = LOG_GROUP
-            
             # Send to target chat
             await gf.send_file(
                 target_chat_id,
@@ -570,19 +581,29 @@ class SmartTelegramBot:
                 thumb=thumb_path
             )
             
-            # Send to log group without crashing
-            await gf.send_file(
-                log_chat_id,
-                uploaded,
-                caption=html_caption,
-                attributes=attributes,
-                parse_mode='html',
-                thumb=thumb_path
-            )
-            
-        except Exception as e:
-            await app.send_message(LOG_GROUP, f"**ShuklaLib Upload Failed:** {str(e)}")
+        except Exception as exc:
+            if LOG_GROUP:
+                try:
+                    await app.send_message(self._telegram_peer(LOG_GROUP), f"**SpyLib Upload Failed:** {exc}")
+                except Exception:
+                    logging.exception("Could not report SpyLib upload failure")
             raise
+
+        # Delivery already succeeded. A log failure must not trigger a retry.
+        if LOG_GROUP:
+            try:
+                log_chat_id = self._telegram_peer(LOG_GROUP)
+                if log_chat_id != target_chat_id:
+                    await gf.send_file(
+                        log_chat_id,
+                        uploaded,
+                        caption=html_caption,
+                        attributes=attributes,
+                        parse_mode='html',
+                        thumb=thumb_path
+                    )
+            except Exception:
+                logging.exception("SpyLib delivered the file but could not copy it to LOG_GROUP")
 
     async def handle_large_file_upload(self, file_path: str, sender: int, edit_msg, caption: str):
         """Handle files larger than 2GB using pro client"""
@@ -1199,6 +1220,7 @@ async def user_input_handler(event):
         if session_type == 'setchat':
             try:
                 chat_id = event.text.strip()
+                telegram_bot.parse_target_chat(chat_id)
                 telegram_bot.user_chat_ids[user_id] = chat_id
                 await event.respond(f"✅ Target chat set to: `{chat_id}`")
             except ValueError:
