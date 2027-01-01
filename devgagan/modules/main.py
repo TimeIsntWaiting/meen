@@ -115,6 +115,8 @@ async def single_link(_, message):
             await set_interval(user_id, interval_minutes=45)
     except td.FloodLimit as exc:
         await message.reply(str(exc))
+    except td.LoginRequired:
+        await message.reply("Your download session is unavailable. Please /login again.")
     except FloodWait as fw:
         await message.reply(f"Telegram rate limit. Try again after {fw.value} seconds.")
     except Exception:

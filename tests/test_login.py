@@ -131,3 +131,53 @@ class LoginHandler(unittest.IsolatedAsyncioTestCase):
         client.close.assert_any_await(logout=True)
         self.db.clear_session_record.assert_awaited_once_with(10)
         self.message.reply.assert_awaited_with("Login cancelled.")
+
+    async def test_already_logged_in_reports_clearly(self):
+        client = td.TDClient.__new__(td.TDClient)
+        client.call = AsyncMock(side_effect=[
+            {"@type": "authorizationStateReady"}, {"id": 10},
+        ])
+        client.close = AsyncMock()
+        config = Obj(API_ID=1, API_HASH="hash")
+        with patch.dict("sys.modules", {"config": config, "devgagan.core.mongo": Obj(db=self.db)}), \
+                patch.object(Path, "home", return_value=self.root), \
+                patch.object(td, "TDClient", return_value=client):
+            await self.login.generate_session(self.app, self.message)
+
+        self.app.ask.assert_not_awaited()
+        self.message.reply.assert_awaited_with("✅ Already logged in! Use /logout first to switch accounts.")
+
+    async def test_cancel_at_password_does_not_delete_cancel_message(self):
+        cancel_msg = Obj(text="/cancel", delete=AsyncMock())
+        self.app.ask.side_effect = [
+            Obj(text="+919876543210"),
+            Obj(text="1 2 3 4 5"),
+            cancel_msg,
+        ]
+        client = td.TDClient.__new__(td.TDClient)
+        client.call = AsyncMock(side_effect=[
+            {"@type": "authorizationStateWaitPhoneNumber"}, {},
+            {"@type": "authorizationStateWaitCode"}, {},
+            {"@type": "authorizationStateWaitPassword"},
+        ])
+        client.close = AsyncMock()
+        config = Obj(API_ID=1, API_HASH="hash")
+        with patch.dict("sys.modules", {"config": config, "devgagan.core.mongo": Obj(db=self.db)}), \
+                patch.object(Path, "home", return_value=self.root), \
+                patch.object(td, "TDClient", return_value=client):
+            await self.login.generate_session(self.app, self.message)
+
+        cancel_msg.delete.assert_not_awaited()
+        self.db.clear_session_record.assert_awaited_once_with(10)
+        self.message.reply.assert_awaited_with("Login cancelled.")
+
+    async def test_logout_blocked_while_locked(self):
+        lock = td.user_lock(10)
+        await lock.acquire()
+        try:
+            await self.login.clear_db(self.app, self.message)
+        finally:
+            lock.release()
+        self.db.remove_session.assert_not_awaited()
+        self.message.reply.assert_awaited_with(
+            "A login or download is in progress. Send /cancel first, then run /logout.")

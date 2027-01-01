@@ -31,6 +31,8 @@ log = logging.getLogger(__name__)
 @app.on_message(filters.private & filters.command("logout"))
 async def clear_db(client, message):
     user_id = message.from_user.id
+    if td.user_lock(user_id).locked():
+        return await message.reply("A login or download is in progress. Send /cancel first, then run /logout.")
     await db.remove_session(user_id)
     await message.reply("Logged out. Check Settings → Devices to revoke any remaining sessions.")
 
@@ -41,19 +43,23 @@ async def generate_session(client, message):
     if td.user_lock(user_id).locked():
         return await message.reply("A login or download is already in progress.")
 
+    prompted = False
+
     async def notify(text):
         await message.reply(text)
 
     async def ask_text(prompt, timeout=300, delete_reply=False):
+        nonlocal prompted
+        prompted = True
         reply = await client.ask(user_id, prompt, filters=filters.text, timeout=timeout)
         raw = (reply.text or "") if reply else ""
+        if raw.strip().lower() == "/cancel":
+            raise td.LoginCancelled("Login cancelled.")
         if delete_reply and reply is not None:
             delete = getattr(reply, "delete", None)
             if delete:
                 with suppress(Exception):
                     await delete()
-        if raw.strip().lower() == "/cancel":
-            raise td.LoginCancelled("Login cancelled.")
         return raw
 
     async def ask_phone():
@@ -62,7 +68,7 @@ async def generate_session(client, message):
             phone = re.sub(r"[\s\-()]+", "", raw.strip())
             if re.fullmatch(r"\+\d{6,15}", phone):
                 return phone
-            await notify("Please include the country code (for example, +919876543210).")
+            await notify("Please include the country code (for example, +919876543210), or send /cancel.")
         raise td.LoginExpired("Invalid phone number. Please use /login again.")
 
     async def ask_code():
@@ -71,7 +77,7 @@ async def generate_session(client, message):
             code = re.sub(r"[\s\-]+", "", raw.strip())
             if code.isdigit():
                 return code
-            await notify("Invalid login code. Please enter the numeric code.")
+            await notify("Invalid login code. Please enter the numeric code, or send /cancel.")
         raise td.LoginExpired("Invalid login code. Please use /login again.")
 
     async def ask_password(hint=""):
@@ -82,7 +88,7 @@ async def generate_session(client, message):
             raw = await ask_text(prompt, timeout=300, delete_reply=True)
             if raw:
                 return raw
-            await notify("Password cannot be empty. Please try again.")
+            await notify("Password cannot be empty. Please try again, or send /cancel.")
         raise td.LoginExpired("Password cannot be empty. Please use /login again.")
 
     auth = SimpleNamespace(phone=ask_phone, code=ask_code, password=ask_password, notify=notify)
@@ -91,11 +97,14 @@ async def generate_session(client, message):
             pass
     except td.LoginCancelled:
         return await message.reply("Login cancelled.")
-    except (td.LoginExpired, td.FloodLimit) as exc:
+    except (td.LoginExpired, td.FloodLimit, td.LoginRequired) as exc:
         return await message.reply(str(exc))
     except (ListenerTimeout, asyncio.TimeoutError, TimeoutError):
         return await message.reply("Login timed out. Use /login to try again.")
     except Exception:
         log.warning("TDLib login failed for user %s", user_id)
         return await message.reply("Login failed. Use /login to try again.")
-    await message.reply("✅ Logged in successfully!")
+    if prompted:
+        await message.reply("✅ Logged in successfully!")
+    else:
+        await message.reply("✅ Already logged in! Use /logout first to switch accounts.")

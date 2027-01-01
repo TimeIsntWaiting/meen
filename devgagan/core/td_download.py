@@ -81,8 +81,11 @@ class TDClient:
             if not owner:
                 continue
             if data["@type"] in ("updateMessageSendSucceeded", "updateMessageSendFailed", "updateFile"):
-                for callback in owner.send_updates:
-                    callback(data)
+                for callback in tuple(owner.send_updates):
+                    try:
+                        callback(data)
+                    except Exception:
+                        log.exception("TDLib update callback failed")
             future = owner.pending.get(data.get("@extra"))
             if future and not future.done():
                 future.set_result(data)
@@ -103,6 +106,8 @@ class TDClient:
             await asyncio.wait_for(self.closed.wait(), 20)
 
     async def call(self, method, **params):
+        if hasattr(self, "closed") and self.closed.is_set():
+            raise RuntimeError("TDLib client closed")
         key = next(self.ids)
         future = self.pending[key] = asyncio.get_running_loop().create_future()
         try:
@@ -126,7 +131,7 @@ class TDClient:
 
     async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, auth=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        deadline = time.monotonic() + (900 if auth else 15)
+        deadline = time.monotonic() + (1800 if auth else 15)
         submitted = None
         submitted_at = 0.0
         attempts = {"phone": 0, "code": 0, "password": 0}
@@ -159,6 +164,8 @@ class TDClient:
                         await self.call("setAuthenticationPhoneNumber", phone_number=phone)
                     except TDError as exc:
                         detail = exc.message.upper()
+                        if "FLOOD" in detail:
+                            raise FloodLimit("Telegram rate limit. Try again later.") from exc
                         if "PHONE_NUMBER_INVALID" in detail:
                             if attempts["phone"] >= max_attempts:
                                 raise LoginExpired("Invalid phone number. Please use /login again.") from exc
@@ -182,6 +189,8 @@ class TDClient:
                     await self.call("checkAuthenticationCode", code=code)
                 except TDError as exc:
                     detail = exc.message.upper()
+                    if "FLOOD" in detail:
+                        raise FloodLimit("Telegram rate limit. Try again later.") from exc
                     if "PHONE_CODE_INVALID" in detail or "PHONE_CODE_EMPTY" in detail:
                         if attempts["code"] >= max_attempts:
                             raise LoginExpired("Invalid login code. Please use /login again.") from exc
@@ -203,6 +212,8 @@ class TDClient:
                     await self.call("checkAuthenticationPassword", password=password)
                 except TDError as exc:
                     detail = exc.message.upper()
+                    if "FLOOD" in detail:
+                        raise FloodLimit("Telegram rate limit. Try again later.") from exc
                     if "PASSWORD_HASH_INVALID" in detail or "PASSWORD_EMPTY" in detail:
                         if attempts["password"] >= max_attempts:
                             raise LoginExpired("Incorrect password. Please use /login again.") from exc
@@ -392,6 +403,7 @@ async def account(sender, auth=None):
         instance = TDClient()
         if auth:
             authenticating.add(sender)
+        cleaned = False
         try:
             expected = record.get("td_account_id", sender)
             active = await instance.authorize(API_ID, API_HASH, root,
@@ -401,16 +413,21 @@ async def account(sender, auth=None):
             yield instance
         except BaseException:
             if auth:
+                cleaned = True
                 try:
-                    await instance.close(logout=True)
+                    with suppress(Exception):
+                        await instance.close(logout=True)
                 finally:
                     if root.exists():
                         await asyncio.to_thread(shutil.rmtree, root)
-                    await db.clear_session_record(sender)
+                    with suppress(Exception):
+                        await db.clear_session_record(sender)
             raise
         finally:
             authenticating.discard(sender)
-            await instance.close()
+            if not cleaned:
+                with suppress(Exception):
+                    await instance.close()
 
 
 async def _transfer(td, media, kind, filename, progress, args, remote):

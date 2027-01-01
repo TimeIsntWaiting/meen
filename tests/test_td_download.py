@@ -147,6 +147,36 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(td.LoginExpired):
             await self.client.authorize(1, "hash", self.root, expected_id=10, auth=auth)
 
+    async def test_flood_error_during_login(self):
+        auth = Obj(
+            phone=AsyncMock(return_value="+919876543210"),
+            code=AsyncMock(return_value="12345"),
+            password=AsyncMock(return_value="secret"),
+            notify=AsyncMock(),
+        )
+        self.client.call.side_effect = [
+            {"@type": "authorizationStateWaitPassword"},
+            td.TDError("checkAuthenticationPassword", 400, "PHONE_PASSWORD_FLOOD")]
+        with self.assertRaises(td.FloodLimit):
+            await self.client.authorize(1, "hash", self.root, expected_id=10, auth=auth)
+
+    async def test_login_cancel_cleanup_survives_close_error(self):
+        db = AsyncMock()
+        modules = {"config": Obj(API_ID=1, API_HASH="hash"), "devgagan.core.mongo": Obj(db=db)}
+        instance = AsyncMock()
+        db.get_data.return_value = None
+        instance.authorize.side_effect = td.LoginCancelled("cancelled")
+        instance.close.side_effect = RuntimeError("close failed")
+        with patch.dict("sys.modules", modules), patch.object(Path, "home", return_value=self.root), \
+                patch.object(td, "TDClient", return_value=instance):
+            td.user_path(10).mkdir(parents=True)
+            with self.assertRaises(td.LoginCancelled):
+                async with td.account(10, Obj()):
+                    self.fail("cancelled login must not yield a client")
+            instance.close.assert_awaited_once_with(logout=True)
+            db.clear_session_record.assert_awaited_once_with(10)
+            self.assertFalse(td.user_path(10).exists())
+
     async def test_no_password_prompt_without_auth(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPassword"}
         with self.assertRaises(td.TwoStepRequired):
