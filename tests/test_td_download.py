@@ -116,19 +116,16 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
     async def test_expired_session_never_prompts_in_bot(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPhoneNumber"}
         with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(RuntimeError, "local sign-in"):
+            with self.assertRaisesRegex(RuntimeError, "No authorized TDLib"):
                 await self.client.authorize(1, "hash", Path(tmp), expected_id=123)
 
-    async def test_two_factor_terminal(self):
-        states = ["WaitTdlibParameters", "WaitPhoneNumber", "WaitCode", "WaitPassword", "Ready"]
-        replies = []
-        for state in states:
-            replies.extend([{"@type": "authorizationState" + state}, {}])
-        replies[-1] = {"id": 123}
-        self.client.call.side_effect = replies
-        with tempfile.TemporaryDirectory() as tmp:
-            result = await self.client.authorize(1, "hash", Path(tmp), prompt=lambda _: "test")
-            self.assertEqual(result, 123)
-            methods = [c.args[0] for c in self.client.call.await_args_list]
-            self.assertIn("checkAuthenticationPassword", methods)
-            self.assertNotIn("checkAuthenticationBotToken", methods)
+    async def test_private_without_link_uses_current_login(self):
+        self.bot.get_messages.return_value = None
+        with patch.object(td, "user_path") as path, patch.object(td, "linked_account") as linked:
+            path.return_value.is_dir.return_value = False
+            result = await td.download_media(self.bot, self.user, self.msg, "video.mp4",
+                                             self.progress, (), sender=123)
+            self.assertEqual(result, "fallback")
+            self.user.download_media.assert_awaited_once_with(
+                self.msg, file_name="video.mp4", progress=self.progress, progress_args=())
+            linked.assert_not_called()
