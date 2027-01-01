@@ -13,6 +13,7 @@
 # ---------------------------------------------------
 
 import asyncio
+import shutil
 import logging
 import os
 import re
@@ -28,12 +29,12 @@ import aiofiles
 import pymongo
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
 from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
-from pyrogram.enums import MessageMediaType, ParseMode
+from pyrogram.enums import ParseMode
 from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 from telethon import events, Button
 from devgagan import app, sex as gf
 from devgagan.core.func import *
-from devgagan.core.td_download import download_media as download_source
+from devgagan.core import td_download as td
 from devgagan.core.mongo import db as odb
 from devgagantools import fast_upload
 from config import MONGO_DB as MONGODB_CONNECTION_STRING, LOG_GROUP, OWNER_ID, STRING, API_ID, API_HASH
@@ -160,25 +161,6 @@ class MediaProcessor:
             return 'document'
         return 'document'
     
-    @staticmethod
-    def get_media_info(msg) -> Tuple[Optional[str], Optional[int], str]:
-        """Extract filename, file size, and media type from message"""
-        if msg.document:
-            return msg.document.file_name or "document", msg.document.file_size, "document"
-        elif msg.video:
-            return msg.video.file_name or "video.mp4", msg.video.file_size, "video"
-        elif msg.photo:
-            return "photo.jpg", msg.photo.file_size, "photo"
-        elif msg.audio:
-            return msg.audio.file_name or "audio.mp3", msg.audio.file_size, "audio"
-        elif msg.voice:
-            return "voice.ogg", getattr(msg.voice, 'file_size', 1), "voice"
-        elif msg.video_note:
-            return "video_note.mp4", getattr(msg.video_note, 'file_size', 1), "video_note"
-        elif msg.sticker:
-            return "sticker.webp", getattr(msg.sticker, 'file_size', 1), "sticker"
-        return "unknown", 1, "document"
-
 class ProgressManager:
     """Enhanced progress tracking with better formatting"""
     def __init__(self):
@@ -673,7 +655,7 @@ class SmartTelegramBot:
         finally:
             await edit_msg.delete()
 
-    async def handle_message_download(self, userbot, sender: int, edit_id: int, msg_link: str, offset: int, message):
+    async def handle_message_download(self, logged_in, sender: int, edit_id: int, msg_link: str, offset: int, message):
         """Main message processing function with enhanced error handling"""
         edit_msg = None
         file_path = None
@@ -681,66 +663,51 @@ class SmartTelegramBot:
         video_meta = {}
         
         try:
-            # Parse and validate message link
-            msg_link = msg_link.split("?single")[0]
-            protected_channels = self.db.get_protected_channels()
-            
-            # Extract chat and message info
-            chat_id, msg_id = await self._parse_message_link(userbot, msg_link, offset, protected_channels, sender, edit_id)
-            if not chat_id:
+            peer, number, story = td.parse_link(msg_link, sender)
+            public = isinstance(peer, str) and not peer.lstrip("-").isdigit()
+            if not logged_in and (not public or story):
+                await app.send_message(sender, "Please /login first.")
                 return
-            
-            # Get target chat configuration
-            target_chat_str = self.user_chat_ids.get(message.chat.id, str(message.chat.id))
+            target_chat_str = self.user_chat_ids.get(sender, str(sender))
             target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
-            
-            # Fetch message
-            msg = await userbot.get_messages(chat_id, msg_id)
-            if not msg or msg.service or msg.empty:
-                await app.delete_messages(sender, edit_id)
-                return
-            
-            # Handle special message types
-            if await self._handle_special_messages(msg, target_chat_id, topic_id, edit_id, sender):
-                return
-                
-            # Process media files
-            if not msg.media:
-                return
-            
-            filename, file_size, media_type = self.media_processor.get_media_info(msg)
-            
-            # 🔥 FIX: Extract metadata and original thumbnail directly from original video message
-            if msg.video:
-                video_meta = {
-                    'width': getattr(msg.video, 'width', 0),
-                    'height': getattr(msg.video, 'height', 0),
-                    'duration': getattr(msg.video, 'duration', 0)
-                }
-                if getattr(msg.video, 'thumbs', None):
-                    try:
-                        orig_thumb_path = f"{sender}_orig.jpg"
-                        await userbot.download_media(msg.video.thumbs[-1].file_id, file_name=orig_thumb_path)
-                    except Exception as e:
-                        print(f"Original thumb download error: {e}")
-                        orig_thumb_path = None
-
-            # Handle direct media types (voice, video_note, sticker)
-            if await self._handle_direct_media(msg, target_chat_id, topic_id, edit_id, media_type):
-                return
-            
-            # Download file
             edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
-            
-            progress_args = ("╭──────────────╮\n│ **__Downloading...__**\n├────────", edit_msg, time.time())
-            file_path = await download_source(
-                app, userbot, msg, filename, progress_bar, progress_args, sender=sender
-            )
-            
-            # Process caption and filename
-            caption = await self.process_user_caption(msg.caption.markdown if msg.caption else "", sender)
+            async with td.source(sender, logged_in) as source:
+                chat_id = await source.resolve(peer)
+                if chat_id in self.db.get_protected_channels():
+                    await app.send_message(sender, "❌ This channel is protected.")
+                    return
+                msg = await source.message(chat_id, number + offset, story)
+                media_type = msg.kind
+                if media_type == "text":
+                    if self.db.get_user_data(sender, "forward_text", True):
+                        result = await app.send_message(target_chat_id, msg.text, reply_to_message_id=topic_id)
+                        await result.copy(LOG_GROUP)
+                    return
+                if media_type == "video":
+                    video_meta = {k: msg.metadata.get(k, 0) for k in ("width", "height", "duration")}
+                    thumb = msg.metadata.get("thumbnail")
+                    if thumb:
+                        try:
+                            orig_thumb_path = await source.thumbnail(thumb["file"])
+                        except Exception:
+                            logging.warning("Original thumbnail unavailable")
+                progress_args = ("**Downloading...**", edit_msg, time.time())
+                file_path = await source.transfer(msg, progress=progress_bar, args=progress_args)
+
+            file_size = os.path.getsize(file_path)
+            if public:
+                custom = self.user_caption_prefs.get(str(sender), "")
+                caption = await self._format_caption_with_custom(msg.caption, sender, custom)
+            else:
+                caption = await self.process_user_caption(msg.caption, sender)
+            if media_type in ("voice_note", "video_note", "sticker"):
+                send = {"voice_note": app.send_voice, "video_note": app.send_video_note,
+                        "sticker": app.send_sticker}[media_type]
+                result = await send(target_chat_id, file_path, reply_to_message_id=topic_id)
+                await result.copy(LOG_GROUP)
+                return
             file_path = await self.file_ops.process_filename(file_path, sender)
-            
+
             # Handle photos separately
             if media_type == "photo":
                 result = await app.send_photo(target_chat_id, file_path, caption=caption, reply_to_message_id=topic_id)
@@ -775,6 +742,7 @@ class SmartTelegramBot:
         except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid) as e:
             await app.edit_message_text(sender, edit_id, "❌ Access denied. Have you joined the channel?")
         except Exception as e:
+            await app.send_message(sender, "Download or upload failed. Check access and /login.")
             print(f"Error in message handling: {e}")
             await app.send_message(LOG_GROUP, f"**Error:** {str(e)}")
         finally:
@@ -784,243 +752,6 @@ class SmartTelegramBot:
             if orig_thumb_path:
                 await self.file_ops._cleanup_file(orig_thumb_path)
             gc.collect()
-
-    async def _parse_message_link(self, userbot, msg_link: str, offset: int, protected_channels: Set[int], sender: int, edit_id: int) -> Tuple[Optional[int], Optional[int]]:
-        """Parse different types of message links"""
-        msg_link = msg_link.split("?")[0].rstrip("/")
-        
-        if 't.me/c/' in msg_link or 't.me/b/' in msg_link:
-            parts = msg_link.split("/")
-            if 't.me/b/' in msg_link:
-                chat_id = parts[parts.index('b') + 1]
-                msg_id = int(parts[-1]) + offset
-            else:
-                chat_id = int('-100' + parts[parts.index('c') + 1])
-                msg_id = int(parts[-1]) + offset
-            
-            if chat_id in protected_channels:
-                await app.edit_message_text(sender, edit_id, "❌ This channel is protected by ** @shuklabots**.")
-                return None, None
-                
-            return chat_id, msg_id
-        
-        elif '/s/' in msg_link:
-            await app.edit_message_text(sender, edit_id, "📖 Story Link Detected...")
-            if not gf:
-                await app.edit_message_text(sender, edit_id, "❌ Login required to save stories...")
-                return None, None
-            
-            parts = msg_link.split("/")
-            chat = f"-100{parts[3]}" if parts[3].isdigit() else parts[3]
-            msg_id = int(parts[-1])
-            await self._download_user_stories(gf, chat, msg_id, sender, edit_id)
-            return None, None
-        
-        else:
-            await app.edit_message_text(sender, edit_id, "🔗 Public link detected...")
-            parts = msg_link.split("/")
-            chat = msg_link.split("t.me/")[1].split("/")[0]
-            msg_id = int(parts[-1])
-            await self._copy_public_message(app, userbot, sender, chat, msg_id, edit_id)
-            return None, None
-
-    async def _handle_special_messages(self, msg, target_chat_id: int, topic_id: Optional[int], edit_id: int, sender: int) -> bool:
-        """Handle special message types that don't require downloading"""
-        forward_text = self.db.get_user_data(sender, "forward_text", True)
-        
-        if msg.media == MessageMediaType.WEB_PAGE_PREVIEW:
-            if not forward_text:
-                await app.edit_message_text(sender, edit_id, "⏭️ Text message skipped (Disabled in settings).")
-                await asyncio.sleep(2)
-                await app.delete_messages(sender, edit_id)
-                return True
-            result = await app.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
-            await result.copy(LOG_GROUP)
-            await app.delete_messages(sender, edit_id)
-            return True
-        
-        if msg.text:
-            if not forward_text:
-                await app.edit_message_text(sender, edit_id, "⏭️ Text message skipped (Disabled in settings).")
-                await asyncio.sleep(2)
-                await app.delete_messages(sender, edit_id)
-                return True
-            result = await app.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
-            await result.copy(LOG_GROUP)
-            await app.delete_messages(sender, edit_id)
-            return True
-            
-        return False
-
-    async def _handle_direct_media(self, msg, target_chat_id: int, topic_id: Optional[int], edit_id: int, media_type: str) -> bool:
-        """Handle media that can be sent directly without downloading"""
-        result = None
-        
-        try:
-            if media_type == "sticker":
-                result = await app.send_sticker(target_chat_id, msg.sticker.file_id, reply_to_message_id=topic_id)
-            elif media_type == "voice":
-                result = await app.send_voice(target_chat_id, msg.voice.file_id, reply_to_message_id=topic_id)
-            elif media_type == "video_note":
-                result = await app.send_video_note(target_chat_id, msg.video_note.file_id, reply_to_message_id=topic_id)
-            
-            if result:
-                await result.copy(LOG_GROUP)
-                await app.delete_messages(msg.chat.id, edit_id)
-                return True
-                
-        except Exception as e:
-            print(f"Direct media send failed: {e}")
-            return False
-            
-        return False
-
-    async def _download_user_stories(self, userbot, chat_id: str, msg_id: int, sender: int, edit_id: int):
-        """Download and send user stories"""
-        try:
-            edit_msg = await app.edit_message_text(sender, edit_id, "📖 Downloading Story...")
-            story = await userbot.get_stories(chat_id, msg_id)
-            
-            if not story or not story.media:
-                await edit_msg.edit("❌ No story available or no media.")
-                return
-            
-            file_path = await userbot.download_media(story)
-            await edit_msg.edit("📤 Uploading Story...")
-            
-            if story.media == MessageMediaType.VIDEO:
-                await app.send_video(sender, file_path)
-            elif story.media == MessageMediaType.DOCUMENT:
-                await app.send_document(sender, file_path)
-            elif story.media == MessageMediaType.PHOTO:
-                await app.send_photo(sender, file_path)
-            
-            if file_path and os.path.exists(file_path):
-                os.remove(file_path)
-            await edit_msg.edit("✅ Story processed successfully.")
-            
-        except RPCError as e:
-            await app.edit_message_text(sender, edit_id, f"❌ Error: {e}")
-
-    async def _copy_public_message(self, app_client, userbot, sender: int, chat_id: str, message_id: int, edit_id: int):
-        """Handle copying from public channels/groups"""
-        target_chat_str = self.user_chat_ids.get(sender, str(sender))
-        target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
-        forward_text = self.db.get_user_data(sender, "forward_text", True)
-        file_path = None
-        orig_thumb_path = None
-        video_meta = {}
-        
-        try:
-            # Try direct copy first
-            msg = bot_message = await app_client.get_messages(chat_id, message_id)
-            custom_caption = self.user_caption_prefs.get(str(sender), "")
-            final_caption = await self._format_caption_with_custom(msg.caption or '', sender, custom_caption)
-
-            if msg.media and not msg.document and not msg.video:
-                if msg.photo:
-                    result = await app_client.send_photo(target_chat_id, msg.photo.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                elif msg.video:
-                    result = await app_client.send_video(target_chat_id, msg.video.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                elif msg.document:
-                    result = await app_client.send_document(target_chat_id, msg.document.file_id, caption=final_caption, reply_to_message_id=topic_id)
-                
-                if 'result' in locals():
-                    await result.copy(LOG_GROUP)
-                    await app.delete_messages(sender, edit_id)
-                    return
-
-            elif msg.text:
-                if not forward_text:
-                    await app_client.edit_message_text(sender, edit_id, "⏭️ Text message skipped.")
-                    await asyncio.sleep(2)
-                    await app_client.delete_messages(sender, edit_id)
-                    return
-                
-                result = await app_client.copy_message(target_chat_id, chat_id, message_id, reply_to_message_id=topic_id)
-                await result.copy(LOG_GROUP)
-                await app.delete_messages(sender, edit_id)
-                return
-
-            # If direct copy failed, try with userbot
-            if userbot:
-                edit_msg = await app.edit_message_text(sender, edit_id, "🔄 Trying alternative method...")
-                try:
-                    await userbot.join_chat(chat_id)
-                except:
-                    pass
-                
-                chat_info = await userbot.get_chat(f"@{chat_id}")
-                real_chat_id = chat_info.id
-                msg = await userbot.get_messages(real_chat_id, message_id)
-
-                if not msg or msg.service or msg.empty:
-                    await edit_msg.edit("❌ Message not found or inaccessible")
-                    return
-
-                if msg.text:
-                    if not forward_text:
-                        await edit_msg.edit("⏭️ Text message skipped.")
-                        await asyncio.sleep(2)
-                        await edit_msg.delete()
-                        return
-                        
-                    await app_client.send_message(target_chat_id, msg.text.markdown, reply_to_message_id=topic_id)
-                    await edit_msg.delete()
-                    return
-
-                # Download and upload media
-                final_caption = await self._format_caption_with_custom(msg.caption.markdown if msg.caption else "", sender, custom_caption)
-                
-                if msg.video:
-                    video_meta = {
-                        'width': getattr(msg.video, 'width', 0),
-                        'height': getattr(msg.video, 'height', 0),
-                        'duration': getattr(msg.video, 'duration', 0)
-                    }
-                    if getattr(msg.video, 'thumbs', None):
-                        try:
-                            orig_thumb_path = f"{sender}_orig.jpg"
-                            await userbot.download_media(msg.video.thumbs[-1].file_id, file_name=orig_thumb_path)
-                        except Exception as e:
-                            orig_thumb_path = None
-
-                progress_args = ("Downloading...", edit_msg, time.time())
-                file_path = await download_source(
-                    app_client, userbot, msg, None, progress_bar, progress_args, bot_message, sender=sender
-                )
-                file_path = await self.file_ops.process_filename(file_path, sender)
-
-                filename, file_size, media_type = self.media_processor.get_media_info(msg)
-
-                if media_type == "photo":
-                    result = await app_client.send_photo(target_chat_id, file_path, caption=final_caption, reply_to_message_id=topic_id)
-                elif file_size > self.config.SIZE_LIMIT:
-                    free_check = 0
-                    if 'chk_user' in globals():
-                        free_check = await chk_user(chat_id, sender)
-                    
-                    if free_check == 1 or not self.pro_client:
-                        await edit_msg.delete()
-                        await self.file_ops.split_large_file(file_path, app_client, sender, target_chat_id, final_caption, topic_id)
-                        return
-                    else:
-                        await self.handle_large_file_upload(file_path, sender, edit_msg, final_caption)
-                        return
-                else:
-                    upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
-                    if upload_method == "Telethon":
-                        await self.upload_with_telethon(file_path, sender, target_chat_id, final_caption, topic_id, edit_msg, orig_thumb=orig_thumb_path, video_meta=video_meta)
-                    else:
-                        await self.upload_with_pyrogram(file_path, sender, target_chat_id, final_caption, topic_id, edit_msg, orig_thumb=orig_thumb_path, video_meta=video_meta)
-
-        except Exception as e:
-            print(f"Public message copy error: {e}")
-        finally:
-            if file_path:
-                await self.file_ops._cleanup_file(file_path)
-            if orig_thumb_path:
-                await self.file_ops._cleanup_file(orig_thumb_path)
 
     async def _format_caption_with_custom(self, original_caption: str, sender: int, custom_caption: str) -> str:
         """Format caption with user preferences"""
@@ -1125,10 +856,8 @@ async def callback_query_handler(event):
         await event.respond(message)
 
     elif data == b'addsession':
-        telegram_bot.user_sessions[user_id] = 'addsession'
-        await event.respond("🔑 **Session Login**\n\nSend your Pyrogram V2 session string:")
+        await event.respond("Use /login in private chat to connect Telegram.")
 
-    # Settings configuration
     elif data == b'setchat':
         telegram_bot.user_sessions[user_id] = 'setchat'
         await event.respond("💬 **Set Target Chat**\n\nSend the chat ID where files should be sent:")
@@ -1202,13 +931,15 @@ async def thumbnail_handler(event):
     """Handle thumbnail upload"""
     user_id = event.sender_id
     if event.photo:
-        temp_path = await event.download_media()
+        bot = await td.client()
+        photo = await bot.message(await bot.resolve(user_id), event.id)
+        temp_path = await bot.transfer(photo)
         thumb_path = f'{user_id}.jpg'
         
-        if os.path.exists(thumb_path):
-            os.remove(thumb_path)
-        
-        os.rename(temp_path, f'./{user_id}.jpg')
+        try:
+            await asyncio.to_thread(shutil.copyfile, temp_path, thumb_path)
+        finally:
+            await telegram_bot.file_ops._cleanup_file(temp_path)
         await event.respond('✅ Thumbnail saved successfully!')
     else:
         await event.respond('❌ Please send a photo. Try again.')
@@ -1220,6 +951,8 @@ async def user_input_handler(event):
     """Handle user input based on current session state"""
     user_id = event.sender_id
     
+    if user_id in td.authenticating:
+        return
     if user_id in telegram_bot.user_sessions:
         session_type = telegram_bot.user_sessions[user_id]
         
@@ -1260,11 +993,6 @@ async def user_input_handler(event):
                     telegram_bot.db.save_user_data(user_id, "replacement_words", replacements)
                     await event.respond(f"✅ Replacement saved:\n**'{old_word}' → '{new_word}'**")
 
-        elif session_type == 'addsession':
-            session_string = event.text.strip()
-            await odb.set_session(user_id, session_string)
-            await event.respond("✅ Session string added successfully!")
-                
         elif session_type == 'deleteword':
             words_to_delete = event.text.split()
             delete_words = set(telegram_bot.db.get_user_data(user_id, "delete_words", []))
@@ -1296,9 +1024,9 @@ async def lock_channel_handler(event):
         await event.respond(f"❌ Error: {str(e)}")
 
 # Main message handler function (integration point with existing get_msg function)
-async def get_msg(userbot, sender, edit_id, msg_link, i, message):
+async def get_msg(logged_in, sender, edit_id, msg_link, i, message):
     """Main integration function - enhanced version of original get_msg"""
-    await telegram_bot.handle_message_download(userbot, sender, edit_id, msg_link, i, message)
+    await telegram_bot.handle_message_download(logged_in, sender, edit_id, msg_link, i, message)
 
 print("✅ Smart Telegram Bot initialized successfully!")
 print(f"📊 Features loaded:")

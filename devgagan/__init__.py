@@ -17,7 +17,7 @@ import logging
 import time
 from pyrogram import Client
 from pyrogram.enums import ParseMode 
-from config import API_ID, API_HASH, BOT_TOKEN, STRING, MONGO_DB, DEFAULT_SESSION
+from config import API_ID, API_HASH, BOT_TOKEN, STRING, MONGO_DB
 from telethon.sync import TelegramClient
 from motor.motor_asyncio import AsyncIOMotorClient
 
@@ -48,11 +48,6 @@ else:
     pro = None
 
 
-if DEFAULT_SESSION:
-    userrbot = Client("userrbot", api_id=API_ID, api_hash=API_HASH, session_string=DEFAULT_SESSION)
-else:
-    userrbot = None
-
 telethon_client = TelegramClient('telethon_session', API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
 # MongoDB setup
@@ -80,7 +75,5 @@ async def restrict_bot():
     
     if pro:
         await pro.start()
-    if userrbot:
-        await userrbot.start()
 
 loop.run_until_complete(restrict_bot())

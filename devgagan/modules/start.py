@@ -45,7 +45,7 @@ async def set(_, message):
         BotCommand("myplan", "⌛ Get your plan details"),
         BotCommand("add", "➕ Add user to premium"),
         BotCommand("rem", "➖ Remove from premium"),
-        BotCommand("session", "🧵 Generate Pyrogramv2 session"),
+        BotCommand("session", "🧵 Connect your Telegram account"),
         BotCommand("settings", "⚙️ Personalize things"),
         BotCommand("stats", "📊 Get stats of the bot"),
         BotCommand("plan", "🗓️ Check our premium plans"),
@@ -101,7 +101,7 @@ help_pages = [
         "16. **/myplan**\n"
         "> Get details about your plans\n\n"
         "17. **/session**\n"
-        "> Generate Pyrogram V2 session\n\n"
+        "> Connect via TDLib (same as /login)\n\n"
         "18. **/settings**\n"
         "> 1. SETCHATID : To directly upload in channel or group or user's dm use it with -100[chatID]\n"
         "> 2. SETRENAME : To add custom rename tag or username of your channels\n"

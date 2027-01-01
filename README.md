@@ -14,7 +14,7 @@
 see our live bot kn telegram to check the features [Advance Content Saver Bot](https://t.me/advance_content_saver_bot)
 
 ## 📚 About This Branch
-- This branch is based on `Pyrogram V2` offering enhanced stability and a forced login feature. User are not forced to login in bot for public channels but for public groups and private channel they have to do login.
+- [TDLib handles Telegram login and downloads](TDLIB.md). Public posts accessible to the bot need no login.
 - for detailed features scroll down to features section
 
 ---
@@ -23,7 +23,7 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - Extract content from both public and private channels/groups.
 - Rename and forward content to other channels or users.
 - extract restricted content from other bots how to use format link like `https://b/botusername(without @)/message_id(get it from plus messenger)`
-- `/login` method along with `session` based login
+- Private chat login via `/login` or `/session`
 - Custom captions and thumbnails.
 - Auto-remove default video thumbnails.
 - Delete or replace words in filenames and captions.
@@ -53,7 +53,7 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - **`myplan`**: ⌛ Get your plan details.
 - **`add`**: ➕ Add user to premium.
 - **`rem`**: ➖ Remove user from premium.
-- **`session`**: 🧵 Generate Pyrogramv2 session.
+- **`session`** — Alias for `/login`.
 - **`settings`**: ⚙️ Personalize settings.
 - **`stats`**: 📊 Get stats of the bot.
 - **`plan`**: 🗓️ Check our premium plans.
@@ -79,7 +79,7 @@ To run the bot, you'll need to configure a few sensitive variables. Here's how t
 - **`OWNER_ID`**: Use [@missrose_bot](https://t.me/missrose_bot) to get your user ID by sending `/info`.
 - **`CHANNEL_ID`**: The ID of the channel for forced subscription.
 - **`LOG_GROUP`**: A group or channel where the bot logs messages. Forward a message to [@userinfobot](https://t.me/userinfobot) to get your channel/group ID.
-- **`MONGO_DB`**: A MongoDB URL for storing session data (recommended for security).
+- **`MONGO_DB`** stores settings and login status. Persist the TDLib directory as described in [TDLIB.md](TDLIB.md).
   
 ### Additional Configuration Options:
 - **`STRING`**: (Optional) Add your **premium account session string** here to allow 4GB file uploads. This is **optional** and can be left empty if not used.
