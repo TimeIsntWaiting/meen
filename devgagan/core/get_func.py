@@ -685,7 +685,7 @@ class SmartTelegramBot:
                 edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
             stage = "source lookup"
             async with td.source(sender, logged_in) as source:
-                if peer is None:  # Saved Messages belong to the account that approved the link.
+                if peer is None:  # Saved Messages belong to the logged-in account.
                     peer = source.account_id
                 chat_id = await source.resolve(peer)
                 if chat_id in self.db.get_protected_channels():
@@ -897,9 +897,13 @@ async def callback_query_handler(event):
 
     # Session management
     elif data == b'logout':
-        await odb.remove_session(user_id)
+        if td.user_lock(user_id).locked():
+            await event.respond("A login or download is in progress. Send /cancel first, then try logging out.")
+            return
         user_data = await odb.get_data(user_id)
-        message = "✅ Logged out successfully!" if user_data and user_data.get("session") is None else "❌ You are not logged in."
+        was_logged_in = bool(user_data and user_data.get("session")) or td.user_path(user_id).is_dir()
+        await odb.remove_session(user_id)
+        message = "✅ Logged out successfully!" if was_logged_in else "❌ You are not logged in."
         await event.respond(message)
 
     elif data == b'addsession':
@@ -971,7 +975,7 @@ async def callback_query_handler(event):
             else:
                 await event.respond("❌ Error occurred while resetting settings.")
         except Exception as e:
-            event.respond(f"❌ Reset failed: {e}")
+            await event.respond(f"❌ Reset failed: {e}")
 
 @gf.on(events.NewMessage(func=lambda e: e.sender_id in telegram_bot.pending_photos))
 async def thumbnail_handler(event):
@@ -1001,6 +1005,9 @@ async def user_input_handler(event):
     if user_id in td.authenticating:
         return
     if user_id in telegram_bot.user_sessions:
+        if not event.text:
+            await event.respond("❌ Please send a text message.")
+            return
         session_type = telegram_bot.user_sessions[user_id]
         
         if session_type == 'setchat':

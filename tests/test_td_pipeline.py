@@ -26,20 +26,8 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
                 patch("pymongo.MongoClient"), tempfile.TemporaryDirectory() as tmp:
             from devgagan.core import get_func as pipeline
             from devgagan.modules import login, main
-            decision = asyncio.get_running_loop().create_future()
-            login._pending[22] = (10, "nonce", decision)
-            query = SimpleNamespace(from_user=SimpleNamespace(id=10), data="link_yes_nonce",
-                                    answer=AsyncMock(), message=AsyncMock())
-            await login.confirm_account(package.app, query)
-            self.assertFalse(decision.done())
-            query.from_user.id = 22
-            query.data = "link_yes_stale"
-            await login.confirm_account(package.app, query)
-            self.assertFalse(decision.done())
-            query.data = "link_yes_nonce"
-            await login.confirm_account(package.app, query)
-            self.assertTrue(decision.result())
-            login._pending.clear()
+            self.assertFalse(hasattr(login, "approve_account"))
+            self.assertFalse(hasattr(login, "confirm_account"))
             bot = pipeline.telegram_bot
             bot.db.get_protected_channels = lambda: set()
             settings = {"upload_method": "Telethon", "rename_tag": "new", "custom_caption": "tag"}

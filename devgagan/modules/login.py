@@ -13,53 +13,26 @@
 # ---------------------------------------------------
 
 import asyncio
-import io
-import qrcode
-import secrets
+import logging
+import re
 from contextlib import suppress
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from types import SimpleNamespace
 
 from pyrogram import filters
+from pyrogram.errors import ListenerTimeout
 
 from devgagan import app
 from devgagan.core import td_download as td
 from devgagan.core.mongo import db
 
-
-# Only the account that scanned the QR can approve this exact pairing.
-_pending = {}
-
-
-@app.on_message(filters.private & filters.command("approve"))
-async def approve_account(client, message):
-    request = _pending.get(message.from_user.id)
-    if not request:
-        return await message.reply("No pending link for this account.")
-    owner, token, _ = request
-    await message.reply(
-        f"Allow Telegram user {owner} to read and download from this account, "
-        "including private chats and Saved Messages? Files are copied to LOG_GROUP. "
-        "Only approve if you control both accounts. Revoke access in Settings → Devices.",
-        reply_markup=InlineKeyboardMarkup([[
-            InlineKeyboardButton("Approve", callback_data="link_yes_" + token),
-            InlineKeyboardButton("Reject", callback_data="link_no_" + token),
-        ]]))
-
-
-@app.on_callback_query(filters.regex(r"^link_(yes|no)_"))
-async def confirm_account(client, query):
-    request = _pending.get(query.from_user.id)
-    _, decision, token = query.data.split("_", 2)
-    if not request or request[1] != token or request[2].done():
-        return await query.answer("This request expired.")
-    request[2].set_result(decision == "yes")
-    await query.answer()
-    await query.message.edit_text("Link approved." if decision == "yes" else "Link rejected.")
+log = logging.getLogger(__name__)
 
 
 @app.on_message(filters.private & filters.command("logout"))
 async def clear_db(client, message):
     user_id = message.from_user.id
+    if td.user_lock(user_id).locked():
+        return await message.reply("A login or download is in progress. Send /cancel first, then run /logout.")
     await db.remove_session(user_id)
     await message.reply("Logged out. Check Settings → Devices to revoke any remaining sessions.")
 
@@ -70,53 +43,68 @@ async def generate_session(client, message):
     if td.user_lock(user_id).locked():
         return await message.reply("A login or download is already in progress.")
 
-    qr = None
+    prompted = False
 
-    async def show_qr(link):
-        nonlocal qr
-        if qr:
-            await qr.delete()
-        image = io.BytesIO()
-        image.name = "login.png"
-        qrcode.make(link).save(image, format="PNG")
-        image.seek(0)
-        qr = await client.send_photo(
-            user_id, image, protect_content=True,
-            caption="Only scan if you trust this bot with access to your Telegram account. "
-                    "Downloads are copied to the log group. Open this code on another screen, "
-                    "then use Telegram → Settings → Devices → Link Desktop Device. "
-                    "Never send a password or login code here.")
+    async def notify(text):
+        await message.reply(text)
 
-    async def confirm(active):
-        nonlocal qr
-        if qr:
-            with suppress(Exception):
-                await qr.delete()
-            qr = None
-        if active in _pending:
-            return False
-        result = asyncio.get_running_loop().create_future()
-        _pending[active] = (user_id, secrets.token_hex(12), result)
-        try:
-            await message.reply(
-                f"Secondary account detected. Switch to the account that scanned the QR, "
-                f"open this bot and send /approve within 2 minutes. Verify your main ID {user_id}.")
-            return await asyncio.wait_for(result, 120)
-        finally:
-            _pending.pop(active, None)
+    async def ask_text(prompt, timeout=300, delete_reply=False):
+        nonlocal prompted
+        prompted = True
+        reply = await client.ask(user_id, prompt, filters=filters.text, timeout=timeout)
+        raw = (reply.text or "") if reply else ""
+        if raw.strip().lower() == "/cancel":
+            raise td.LoginCancelled("Login cancelled.")
+        if delete_reply and reply is not None:
+            delete = getattr(reply, "delete", None)
+            if delete:
+                with suppress(Exception):
+                    await delete()
+        return raw
 
+    async def ask_phone():
+        for _ in range(3):
+            raw = await ask_text("Enter your phone number with country code.")
+            phone = re.sub(r"[\s\-()]+", "", raw.strip())
+            if re.fullmatch(r"\+\d{6,15}", phone):
+                return phone
+            await notify("Please include the country code (for example, +919876543210), or send /cancel.")
+        raise td.LoginExpired("Invalid phone number. Please use /login again.")
+
+    async def ask_code():
+        for _ in range(3):
+            raw = await ask_text("Enter your Telegram login code.", timeout=600)
+            code = re.sub(r"[\s\-]+", "", raw.strip())
+            if code.isdigit():
+                return code
+            await notify("Invalid login code. Please enter the numeric code, or send /cancel.")
+        raise td.LoginExpired("Invalid login code. Please use /login again.")
+
+    async def ask_password(hint=""):
+        prompt = "Enter your two-step verification password."
+        if hint:
+            prompt = f"{prompt}\nHint: {hint}"
+        for _ in range(3):
+            raw = await ask_text(prompt, timeout=300, delete_reply=True)
+            if raw:
+                return raw
+            await notify("Password cannot be empty. Please try again, or send /cancel.")
+        raise td.LoginExpired("Password cannot be empty. Please use /login again.")
+
+    auth = SimpleNamespace(phone=ask_phone, code=ask_code, password=ask_password, notify=notify)
     try:
-        async with td.account(user_id, show_qr, confirm) as linked:
-            account_id = linked.account_id
-    except td.TwoStepRequired:
-        return await message.reply("Telegram requires two-step verification. This bot cannot "
-                                   "accept passwords. Keep two-step verification enabled.")
-    except (PermissionError, asyncio.TimeoutError):
-        return await message.reply("Login expired or was declined. No account was linked.")
+        async with td.account(user_id, auth):
+            pass
+    except td.LoginCancelled:
+        return await message.reply("Login cancelled.")
+    except (td.LoginExpired, td.FloodLimit, td.LoginRequired) as exc:
+        return await message.reply(str(exc))
+    except (ListenerTimeout, asyncio.TimeoutError, TimeoutError):
+        return await message.reply("Login timed out. Use /login to try again.")
     except Exception:
-        return await message.reply("Login stopped. Use /login later with your own account.")
-    finally:
-        if qr:
-            with suppress(Exception):
-                await qr.delete()
-    await message.reply(f"✅ Connected to account {account_id}. To switch, use /logout then /login.")
+        log.warning("TDLib login failed for user %s", user_id)
+        return await message.reply("Login failed. Use /login to try again.")
+    if prompted:
+        await message.reply("✅ Logged in successfully!")
+    else:
+        await message.reply("✅ Already logged in! Use /logout first to switch accounts.")
