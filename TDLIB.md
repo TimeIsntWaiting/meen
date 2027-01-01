@@ -10,8 +10,16 @@ Use /logout to remove the local session and request revocation.
 Check Telegram Settings → Devices for any remaining sessions, especially after
 a failed logout or a migration from Pyrogram.
 
-Public posts accessible to the bot work without signing in. For other sources,
-sign in with the same account you use to message the bot. Send a link directly
+To use your own secondary account, run /logout first if already connected.
+Start /login from the main account and scan the QR with the secondary account.
+Within two minutes, open the bot from the secondary account, send /approve,
+check the displayed main account ID and tap Approve. Only the scanning
+account can approve. Saved Messages and private links use the connected
+account. Uploads still go to the main account or its configured destination.
+To revoke a link, use /logout from the main account or terminate the Meen
+session from the secondary account in Telegram Settings → Devices.
+
+Public posts accessible to the bot work without signing in. Send a link directly
 or use it as the starting message for /batch. Examples include
 
 - Public post — https://t.me/example/42
@@ -42,7 +50,7 @@ Use a clean install of requirements.txt. The tdjson wheel runs in the bot
 process. Keep ~/.local/share/meen on private persistent storage across restarts
 and redeployments. Each user has a separate users/<Telegram ID> directory.
 Only one bot process should open these databases. MongoDB stores the tdlib
-marker in the existing session field. It cannot restore a lost TDLib database.
+marker in the existing session field and the connected user ID in td_account_id. It cannot restore a lost TDLib database.
 
 Pyrogram session strings and DEFAULT_SESSION are no longer download credentials.
 Existing users must run /login again. Successful login replaces the old MongoDB

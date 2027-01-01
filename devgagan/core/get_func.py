@@ -28,7 +28,7 @@ from contextlib import asynccontextmanager
 import aiofiles
 import pymongo
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
-from pyrogram.errors import ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
+from pyrogram.errors import PeerIdInvalid, ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
 from pyrogram.enums import ParseMode
 from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 from telethon import events, Button
@@ -226,6 +226,15 @@ class CaptionFormatter:
         
         return result.strip()
 
+async def copy_to_log(result):
+    if not LOG_GROUP or result.chat.id == LOG_GROUP:
+        return
+    try:
+        await result.copy(LOG_GROUP)
+    except Exception:
+        logging.exception("Delivery succeeded, but LOG_GROUP copy failed. Check bot permissions and ID.")
+
+
 class FileOperations:
     """File operations with enhanced error handling"""
     def __init__(self, config: BotConfig, db: DatabaseManager):
@@ -323,7 +332,7 @@ class FileOperations:
                             progress=progress_bar,
                             progress_args=("╭──────────────╮\n│ **__Pyro Uploader__**\n├────────", edit_msg, time.time())
                         )
-                        await result.copy(LOG_GROUP)
+                        await copy_to_log(result)
                         await edit_msg.delete()
                     finally:
                         if os.path.exists(part_file):
@@ -492,12 +501,9 @@ class SmartTelegramBot:
                 )
             
             # Copy to log group
-            await result.copy(LOG_GROUP)
+            await copy_to_log(result)
             return result
             
-        except Exception as e:
-            await app.send_message(LOG_GROUP, f"**Pyrogram Upload Failed:** {str(e)}")
-            raise
         finally:
             if edit_msg:
                 try:
@@ -651,9 +657,6 @@ class SmartTelegramBot:
                 # Premium user - send normally
                 await app.copy_message(target_chat_id, LOG_GROUP, result.id)
 
-        except Exception as e:
-            print(f"Large file upload error: {e}")
-            await app.send_message(LOG_GROUP, f"**4GB Upload Error:** {str(e)}")
         finally:
             await edit_msg.delete()
 
@@ -665,7 +668,8 @@ class SmartTelegramBot:
         video_meta = {}
         
         try:
-            peer, number, story = td.parse_link(msg_link, sender)
+            stage = "link parsing"
+            peer, number, story = td.parse_link(msg_link, None)
             public = isinstance(peer, str) and not peer.lstrip("-").isdigit()
             if not logged_in and (not public or story):
                 await app.send_message(sender, "Please /login first.")
@@ -673,7 +677,10 @@ class SmartTelegramBot:
             target_chat_str = self.user_chat_ids.get(sender, str(sender))
             target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
             edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
+            stage = "source lookup"
             async with td.source(sender, logged_in) as source:
+                if peer is None:  # Saved Messages belong to the account that approved the link.
+                    peer = source.account_id
                 chat_id = await source.resolve(peer)
                 if chat_id in self.db.get_protected_channels():
                     await app.send_message(sender, "❌ This channel is protected.")
@@ -681,9 +688,10 @@ class SmartTelegramBot:
                 msg = await source.message(chat_id, number + offset, story)
                 media_type = msg.kind
                 if media_type == "text":
+                    stage = "text delivery"
                     if self.db.get_user_data(sender, "forward_text", True):
                         result = await app.send_message(target_chat_id, msg.text, reply_to_message_id=topic_id)
-                        await result.copy(LOG_GROUP)
+                        await copy_to_log(result)
                     return
                 if media_type == "video":
                     video_meta = {k: msg.metadata.get(k, 0) for k in ("width", "height", "duration")}
@@ -694,8 +702,10 @@ class SmartTelegramBot:
                         except Exception:
                             logging.warning("Original thumbnail unavailable")
                 progress_args = ("**Downloading...**", edit_msg, time.time())
+                stage = "download"
                 file_path = await source.transfer(msg, progress=progress_bar, args=progress_args)
 
+            stage = "upload"
             file_size = os.path.getsize(file_path)
             if public:
                 custom = self.user_caption_prefs.get(str(sender), "")
@@ -713,14 +723,14 @@ class SmartTelegramBot:
                 send = {"voice_note": app.send_voice, "video_note": app.send_video_note,
                         "sticker": app.send_sticker}[media_type]
                 result = await send(target_chat_id, file_path, reply_to_message_id=topic_id)
-                await result.copy(LOG_GROUP)
+                await copy_to_log(result)
                 return
             file_path = await self.file_ops.process_filename(file_path, sender)
 
             # Handle photos separately
             if media_type == "photo":
                 result = await app.send_photo(target_chat_id, file_path, caption=caption, reply_to_message_id=topic_id)
-                await result.copy(LOG_GROUP)
+                await copy_to_log(result)
                 await edit_msg.delete()
                 return
             
@@ -748,12 +758,20 @@ class SmartTelegramBot:
                     
         except td.FloodLimit:
             raise
-        except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid) as e:
-            await app.edit_message_text(sender, edit_id, "❌ Access denied. Have you joined the channel?")
-        except Exception as e:
-            await app.send_message(sender, "Download or upload failed. Check access and /login.")
-            print(f"Error in message handling: {e}")
-            await app.send_message(LOG_GROUP, f"**Error:** {str(e)}")
+        except td.LoginRequired:
+            await app.send_message(sender, "Your download session is unavailable. Use /login.")
+        except td.MessageUnavailable:
+            await app.send_message(sender, f"Message {number + offset} is missing or inaccessible. "
+                                           "Check the link and the connected account's access.")
+        except PeerIdInvalid:
+            logging.exception("Pyrogram peer lookup failed during %s", stage)
+            await app.send_message(sender, "Telegram could not resolve the delivery chat. "
+                                           "Check the target ID in /settings and the bot's access.")
+        except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid):
+            await app.send_message(sender, f"Chat access denied during {stage}. Check chat permissions.")
+        except Exception:
+            logging.exception("Telegram operation failed during %s", stage)
+            await app.send_message(sender, f"Failed during {stage}. Check the source or destination permissions.")
         finally:
             # Cleanup
             if file_path:

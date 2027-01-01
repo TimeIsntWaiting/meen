@@ -176,7 +176,7 @@ async def batch_link(_, message):
     # Start link input
     for attempt in range(3):
         start = await app.ask(message.chat.id, "Please send the start link.\n\n> Maximum tries 3")
-        start_id = start.text.strip()
+        start_id = (start.text or start.caption or "").strip()
         try:
             _, cs, _ = td.parse_link(start_id, user_id)
             if cs > 0:
@@ -192,7 +192,7 @@ async def batch_link(_, message):
     for attempt in range(3):
         num_messages = await app.ask(message.chat.id, f"How many messages do you want to process?\n> Max limit {max_batch_size}")
         try:
-            cl = int(num_messages.text.strip())
+            cl = int((num_messages.text or "").strip())
             if 1 <= cl <= max_batch_size:
                 break
             raise ValueError()

@@ -16,6 +16,18 @@ from contextlib import asynccontextmanager, suppress
 log = logging.getLogger(__name__)
 
 
+class LoginRequired(RuntimeError):
+    pass
+
+
+class MessageUnavailable(RuntimeError):
+    pass
+
+
+class TwoStepRequired(RuntimeError):
+    pass
+
+
 class FloodLimit(RuntimeError):
     """Stop the batch instead of repeatedly submitting limited requests."""
 
@@ -82,6 +94,8 @@ class TDClient:
             result = await asyncio.wait_for(future, 15)
             if result["@type"] == "error" and result["code"] == 429:
                 raise FloodLimit("Telegram rate limit. Try again later.")
+            if result["@type"] == "error" and result["code"] == 404 and method in ("getMessage", "getStory"):
+                raise MessageUnavailable("Message unavailable")
             if result["@type"] == "error":
                 raise RuntimeError(f"TDLib {method} failed ({result['code']})")
             return result
@@ -112,19 +126,20 @@ class TDClient:
                 elif prompt:
                     await self.call("requestQrCodeAuthentication", other_user_ids=[])
                 else:
-                    raise RuntimeError("No authorized TDLib user session")
+                    raise LoginRequired("No authorized TDLib user session")
             elif prompt and state == "authorizationStateWaitOtherDeviceConfirmation":
                 if auth["link"] != last_link:
                     last_link = auth["link"]
                     await prompt(last_link)
                 await asyncio.sleep(1)
             elif state == "authorizationStateWaitPassword":
-                raise PermissionError("Telegram requires a password")
+                raise TwoStepRequired("Telegram requires a password")
             elif state == "authorizationStateReady":
                 me = await self.call("getMe")
                 if expected_id is not None and me["id"] != expected_id:
-                    raise RuntimeError("TDLib account mismatch")
-                return me["id"]
+                    raise LoginRequired("TDLib account mismatch")
+                self.account_id = me["id"]
+                return self.account_id
             else:
                 await asyncio.sleep(0.2)
         raise TimeoutError("TDLib login timed out")
@@ -267,7 +282,7 @@ async def unlink_user(sender, clear_record=None):
         instance = None
         try:
             instance = TDClient()
-            await instance.authorize(API_ID, API_HASH, root, expected_id=sender)
+            await instance.authorize(API_ID, API_HASH, root)
             await instance.close(logout=True)
         except Exception:
             log.warning("TDLib remote logout unconfirmed. Check Telegram Settings > Devices.")
@@ -282,22 +297,27 @@ async def unlink_user(sender, clear_record=None):
 
 
 @asynccontextmanager
-async def account(sender, prompt=None):
+async def account(sender, prompt=None, confirm=None):
     from config import API_ID, API_HASH
     from devgagan.core.mongo import db
     async with user_lock(sender):
         root = user_path(sender)
+        record = await db.get_data(sender) or {}
         if not prompt:
-            record = await db.get_data(sender)
             if not root.is_dir() or not record or record.get("session") != "tdlib":
-                raise RuntimeError("Please /login first")
+                raise LoginRequired("Please /login first")
         instance = TDClient()
         if prompt:
             authenticating.add(sender)
         try:
-            await instance.authorize(API_ID, API_HASH, root, expected_id=sender, prompt=prompt)
+            expected = record.get("td_account_id", sender)
+            active = await instance.authorize(API_ID, API_HASH, root,
+                                              expected_id=None if prompt else expected, prompt=prompt)
             if prompt:
-                await db.set_session(sender, "tdlib")
+                if active != sender and not (record.get("session") == "tdlib" and active == expected):
+                    if not confirm or not await confirm(active):
+                        raise PermissionError("Secondary account did not approve")
+                await db.set_session(sender, active)
             yield instance
         except BaseException:
             if prompt:

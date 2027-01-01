@@ -38,8 +38,9 @@ async def replace_caption(user_id, replace_txt, to_replace):
         await db.update_one({"_id": user_id}, {"$set": {"replace_txt": replace_txt, "to_replace": to_replace}})
     else:
         await db.insert_one({"_id": user_id, "replace_txt": replace_txt, "to_replace": to_replace})
-async def set_session(user_id, session):
-    await db.update_one({"_id": user_id}, {"$set": {"session": session}}, upsert=True)
+async def set_session(user_id, account_id):
+    await db.update_one({"_id": user_id},
+                        {"$set": {"session": "tdlib", "td_account_id": account_id}}, upsert=True)
 
 
 async def clean_words(user_id, new_clean_words):
@@ -77,7 +78,7 @@ async def remove_replace(user_id):
     await db.update_one({"_id": user_id}, {"$set": {"replace_txt": None, "to_replace": None}})
  
 async def clear_session_record(user_id):
-    await db.update_one({"_id": user_id}, {"$unset": {"session": ""}})
+    await db.update_one({"_id": user_id}, {"$unset": {"session": "", "td_account_id": ""}})
 
 
 async def remove_session(user_id):

@@ -29,7 +29,7 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - Delete or replace words in filenames and captions.
 - Auto-pin messages if enabled.
 - download yt/insta/Twitter/fb ect normal ytdlp supported sites that supports best format
-- Login via phone number.
+- Link your secondary account via QR and confirm with `/approve`.
 - **Supports 4GB file uploads**: The bot can handle large file uploads, up to 4GB in size.
 - file splitter if not premium string
 - **Enhanced Timer**: Distinct timers for free and paid users to limit usage and improve service.
@@ -354,7 +354,7 @@ Existing preferences carry over. Channel membership is no longer required.
 <details>
 <summary><b>Update: 7 JULY 2024</b></summary>
 
-- Introduced `/login` via phone number.
+- Phone login has since been replaced by QR authorization.
 - Added auto-pinning of messages and other improvements.
 
 </details>

@@ -18,7 +18,10 @@ API_HASH = getenv("API_HASH", "")
 BOT_TOKEN = getenv("BOT_TOKEN", "")
 OWNER_ID = list(map(int, getenv("OWNER_ID", "").split()))
 MONGO_DB = getenv("MONGO_DB", "")
-LOG_GROUP = getenv("LOG_GROUP", "")
+LOG_GROUP = getenv("LOG_GROUP", "").strip()
+# Pyrogram resolves numeric strings as phone numbers on a peer cache miss.
+if LOG_GROUP.removeprefix("-").isdigit():
+    LOG_GROUP = int(LOG_GROUP)
 FREEMIUM_LIMIT = int(getenv("FREEMIUM_LIMIT", "0"))
 PREMIUM_LIMIT = int(getenv("PREMIUM_LIMIT", "500"))
 WEBSITE_URL = getenv("WEBSITE_URL", "upshrink.com")
