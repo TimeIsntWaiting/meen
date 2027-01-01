@@ -734,7 +734,7 @@ class SmartTelegramBot:
             
             progress_args = ("╭──────────────╮\n│ **__Downloading...__**\n├────────", edit_msg, time.time())
             file_path = await download_source(
-                app, userbot, msg, filename, progress_bar, progress_args
+                app, userbot, msg, filename, progress_bar, progress_args, sender=sender
             )
             
             # Process caption and filename
@@ -987,7 +987,7 @@ class SmartTelegramBot:
 
                 progress_args = ("Downloading...", edit_msg, time.time())
                 file_path = await download_source(
-                    app_client, userbot, msg, None, progress_bar, progress_args, bot_message
+                    app_client, userbot, msg, None, progress_bar, progress_args, bot_message, sender=sender
                 )
                 file_path = await self.file_ops.process_filename(file_path, sender)
 
