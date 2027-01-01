@@ -25,8 +25,8 @@ to the source. Message IDs may have gaps.
 
 ## Upload options
 
-Under /settings → Upload Method, select Pyrogram (default), ShuklaLib
-(Telethon) or TDLib. TDLib uses the bot token for uploads. The bot must have
+Under /settings → Upload Method, select Pyrogram, ShuklaLib
+(Telethon) or TDLib (default). TDLib uses the bot token for uploads. The bot must have
 permission to post in both the destination and LOG_GROUP. Larger files still
 use the existing premium or split-file path. A rate limit on a TDLib send
 stops the batch. Check delivery before manually retrying an interrupted send.

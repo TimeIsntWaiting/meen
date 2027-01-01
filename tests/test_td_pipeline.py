@@ -62,6 +62,7 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
             bot.db.save_user_data = lambda uid, key, value: settings.update({key: value})
             await pipeline.callback_query_handler(event)
             self.assertEqual(settings["upload_method"], "TDLib")
+            del settings["upload_method"]  # Exercise the default in both menu and delivery.
             event.data = b"uploadmethod"
             await pipeline.callback_query_handler(event)
             buttons = event.edit.await_args.kwargs["buttons"]

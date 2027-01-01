@@ -46,6 +46,8 @@ else:
     pro = None
 
 # Constants and Configuration
+DEFAULT_UPLOAD_METHOD = "TDLib"
+
 @dataclass
 class BotConfig:
     DB_NAME: str = "smart_users"
@@ -700,7 +702,7 @@ class SmartTelegramBot:
                 caption = await self._format_caption_with_custom(msg.caption, sender, custom)
             else:
                 caption = await self.process_user_caption(msg.caption, sender)
-            upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
+            upload_method = self.db.get_user_data(sender, "upload_method", DEFAULT_UPLOAD_METHOD)
             if upload_method == "TDLib" and file_size <= self.config.SIZE_LIMIT:
                 if media_type not in ("voice_note", "video_note", "sticker"):
                     file_path = await self.file_ops.process_filename(file_path, sender)
@@ -831,7 +833,7 @@ async def callback_query_handler(event):
 
     # Upload method selection
     elif data == b'uploadmethod':
-        current_method = telegram_bot.db.get_user_data(user_id, "upload_method", "Pyrogram")
+        current_method = telegram_bot.db.get_user_data(user_id, "upload_method", DEFAULT_UPLOAD_METHOD)
         pyro_check = " ✅" if current_method == "Pyrogram" else ""
         td_check = " ✅" if current_method == "TDLib" else ""
         tele_check = " ✅" if current_method == "Telethon" else ""
