@@ -15,7 +15,6 @@
 from pyrogram import filters
 from devgagan import app
 from config import OWNER_ID
-from devgagan.core.func import subscribe
 import asyncio
 from devgagan.core.func import *
 from pyrogram.types import CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
@@ -144,9 +143,6 @@ async def send_or_edit_help_page(_, message, page_number):
  
 @app.on_message(filters.command("help"))
 async def help(client, message):
-    join = await subscribe(client, message)
-    if join == 1:
-        return
  
      
     await send_or_edit_help_page(client, message, 0)

@@ -11,13 +11,14 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 @unittest.skipUnless(importlib.util.find_spec("pyrogram"), "Install requirements.txt")
 class Pipeline(unittest.IsolatedAsyncioTestCase):
-    async def test_saved_message_to_spylib(self):
+    async def test_saved_message_to_shuklalib(self):
         package = ModuleType("devgagan")
         package.__path__ = [str(Path(__file__).resolve().parents[1] / "devgagan")]
         package.sex = MagicMock(send_message=AsyncMock(), send_file=AsyncMock())
+        package.sex.on.side_effect = lambda *_: lambda fn: fn
         package.app = MagicMock(edit_message_text=AsyncMock(), send_message=AsyncMock())
         config = SimpleNamespace(API_ID=1, API_HASH="hash", MONGO_DB="mongodb://localhost",
-                                 OWNER_ID=[], CHANNEL_ID=0, LOG_GROUP=-1001234567890, STRING=None,
+                                 OWNER_ID=[], LOG_GROUP=-1001234567890, STRING=None,
                                  FREEMIUM_LIMIT=2, PREMIUM_LIMIT=3, WEBSITE_URL="", AD_API="")
         with patch.dict("sys.modules", {"devgagan": package, "config": config}), \
                 patch("pymongo.MongoClient"), tempfile.TemporaryDirectory() as tmp:
@@ -56,3 +57,25 @@ class Pipeline(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([item.args[0] for item in sent], [10, config.LOG_GROUP])
             self.assertEqual(sent[0].kwargs["caption"], "hello\n\ntag")
             self.assertFalse(Path(pipeline.fast_upload.await_args.args[1]).exists())
+
+            event = SimpleNamespace(sender_id=10, data=b"tdlib", edit=AsyncMock())
+            bot.db.save_user_data = lambda uid, key, value: settings.update({key: value})
+            await pipeline.callback_query_handler(event)
+            self.assertEqual(settings["upload_method"], "TDLib")
+            event.data = b"uploadmethod"
+            await pipeline.callback_query_handler(event)
+            buttons = event.edit.await_args.kwargs["buttons"]
+            self.assertEqual([getattr(row[0], "type", row[0]).data for row in buttons], [b"pyrogram", b"telethon", b"tdlib"])
+            self.assertIn("✅", buttons[2][0].text)
+            source.call.side_effect = [
+                {"id": 10},
+                {"id": 42 << 20, "chat_id": 10, "content": {"@type": "messageDocument",
+                 "document": {"document": {"id": 7, "size": 4}, "file_name": "file.pdf"}}},
+                {"local": {"path": str(path), "downloaded_size": 4, "is_downloading_completed": True}},
+                {},
+            ]
+            with patch.object(pipeline.td, "account", account), patch.object(pipeline.td_upload, "upload") as upload:
+                await main.get_msg(True, 10, 3, "https://t.me/me/42", 0, None)
+                upload.assert_awaited_once()
+                self.assertEqual(Path(upload.await_args.args[1]).name, "file new.pdf")
+                self.assertEqual(upload.await_args.args[-1], config.LOG_GROUP)

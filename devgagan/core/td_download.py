@@ -1,4 +1,4 @@
-"""TDLib downloads for linked users and the bot. Uploads stay on their existing clients."""
+"""TDLib client for linked users and the bot."""
 import asyncio
 import itertools
 import json
@@ -16,6 +16,10 @@ from contextlib import asynccontextmanager, suppress
 log = logging.getLogger(__name__)
 
 
+class FloodLimit(RuntimeError):
+    """Stop the batch instead of repeatedly submitting limited requests."""
+
+
 class TDClient:
     """One native receiver per process. Route concurrent replies by @extra."""
 
@@ -28,6 +32,7 @@ class TDClient:
         tdjson.td_execute(b'{"@type":"setLogVerbosityLevel","new_verbosity_level":0}')
         self.client = tdjson.td_create_client_id()
         self.pending = {}
+        self.send_updates = set()
         self.ids = itertools.count(1)
         self.closed = asyncio.Event()
         TDClient.clients[self.client] = self
@@ -46,6 +51,9 @@ class TDClient:
             owner = cls.clients.get(data.get("@client_id"))
             if not owner:
                 continue
+            if data["@type"] in ("updateMessageSendSucceeded", "updateMessageSendFailed", "updateFile"):
+                for callback in owner.send_updates:
+                    callback(data)
             future = owner.pending.get(data.get("@extra"))
             if future and not future.done():
                 future.set_result(data)
@@ -72,6 +80,8 @@ class TDClient:
             query = {"@type": method, "@extra": key, **params}
             self.native.td_send(self.client, json.dumps(query).encode())
             result = await asyncio.wait_for(future, 15)
+            if result["@type"] == "error" and result["code"] == 429:
+                raise FloodLimit("Telegram rate limit. Try again later.")
             if result["@type"] == "error":
                 raise RuntimeError(f"TDLib {method} failed ({result['code']})")
             return result
@@ -85,8 +95,11 @@ class TDClient:
 
     async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, prompt=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for _ in range(30):
-            state = (await self.call("getAuthorizationState"))["@type"]
+        last_link = None
+        deadline = time.monotonic() + (120 if prompt else 15)
+        while time.monotonic() < deadline:
+            auth = await self.call("getAuthorizationState")
+            state = auth["@type"]
             if state == "authorizationStateWaitTdlibParameters":
                 await self.call("setTdlibParameters", database_directory=str(root),
                                 use_file_database=True, use_chat_info_database=not bool(token),
@@ -97,22 +110,16 @@ class TDClient:
                 if token:
                     await self.call("checkAuthenticationBotToken", token=token)
                 elif prompt:
-                    phone = await prompt("Enter your phone number with country code, e.g. +19876543210")
-                    await self.call("setAuthenticationPhoneNumber", phone_number=phone)
+                    await self.call("requestQrCodeAuthentication", other_user_ids=[])
                 else:
                     raise RuntimeError("No authorized TDLib user session")
-            elif prompt and state == "authorizationStateWaitCode":
-                code = await prompt("Enter your Telegram login code.")
-                await self.call("checkAuthenticationCode", code="".join(code.split()))
-            elif prompt and state == "authorizationStateWaitPassword":
-                password = await prompt("Enter your Telegram two-step verification password.")
-                await self.call("checkAuthenticationPassword", password=password)
-            elif prompt and state == "authorizationStateWaitEmailAddress":
-                await self.call("setAuthenticationEmailAddress", email_address=await prompt("Enter your login email."))
-            elif prompt and state == "authorizationStateWaitEmailCode":
-                code = await prompt("Enter the code sent to your email.")
-                await self.call("checkAuthenticationEmailCode",
-                                code={"@type": "emailAddressAuthenticationCode", "code": code.strip()})
+            elif prompt and state == "authorizationStateWaitOtherDeviceConfirmation":
+                if auth["link"] != last_link:
+                    last_link = auth["link"]
+                    await prompt(last_link)
+                await asyncio.sleep(1)
+            elif state == "authorizationStateWaitPassword":
+                raise PermissionError("Telegram requires a password")
             elif state == "authorizationStateReady":
                 me = await self.call("getMe")
                 if expected_id is not None and me["id"] != expected_id:
@@ -134,10 +141,14 @@ class TDClient:
             for _ in range(100):
                 try:
                     return (await self.call("getChat", chat_id=chat))["id"]
+                except FloodLimit:
+                    raise
                 except RuntimeError:
                     try:
                         await self.call("loadChats", limit=100, chat_list={
                             "@type": "chatListArchive" if archive else "chatListMain"})
+                    except FloodLimit:
+                        raise
                     except RuntimeError:
                         break
         if chat > 0:

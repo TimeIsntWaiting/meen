@@ -20,3 +20,4 @@ mutagen
 yt-dlp
 speedtest-cli
 tdjson==1.8.73
+qrcode==8.2

@@ -26,7 +26,6 @@ from devgagan.core.func import *
 from devgagan.core.mongo import db
 from pyrogram.errors import FloodWait
 from datetime import datetime, timedelta
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 import subprocess
 from devgagan.modules.shrink import is_user_verified
 async def generate_random_name(length=8):
@@ -80,8 +79,8 @@ async def set_interval(user_id, interval_minutes=45):
 async def single_link(_, message):
     user_id = message.chat.id
 
-    # Check subscription and batch mode
-    if await subscribe(_, message) == 1 or user_id in batch_mode:
+    # Check batch mode
+    if user_id in batch_mode:
         return
 
     # Check if user is already in a loop
@@ -115,8 +114,10 @@ async def single_link(_, message):
         else:
             await process_special_links(logged_in, user_id, msg, link)
             
+    except td.FloodLimit as exc:
+        await message.reply(str(exc))
     except FloodWait as fw:
-        await msg.edit_text(f'Try again after {fw.x} seconds due to floodwait from Telegram.')
+        await msg.edit_text(f'Try again after {fw.value} seconds due to floodwait from Telegram.')
     except Exception as e:
         await msg.edit_text(f"Link: `{link}`\n\n**Error:** {str(e)}")
     finally:
@@ -156,9 +157,6 @@ async def process_special_links(logged_in, user_id, msg, link):
 
 @app.on_message(filters.command("batch") & filters.private)
 async def batch_link(_, message):
-    join = await subscribe(_, message)
-    if join == 1:
-        return
     user_id = message.chat.id
     # Check if a batch process is already running
     if users_loop.get(user_id, False):
@@ -213,12 +211,9 @@ async def batch_link(_, message):
         await message.reply(response_message)
         return
         
-    join_button = InlineKeyboardButton("Join Channel", url="https://t.me/shuklabots")
-    keyboard = InlineKeyboardMarkup([[join_button]])
     pin_msg = await app.send_message(
         user_id,
         f"Batch process started ⚡\nProcessing: 0/{cl}\n\n**Powered by  @shuklabots**",
-        reply_markup=keyboard
     )
     await pin_msg.pin(both_sides=True)
 
@@ -235,13 +230,11 @@ async def batch_link(_, message):
             await process_and_upload_link(logged_in, user_id, msg.id, start_id, offset, message)
             await pin_msg.edit_text(
                 f"Batch process started ⚡\nProcessing: {offset + 1}/{cl}\n\n**Powered by @shuklabots**",
-                reply_markup=keyboard
             )
 
         await set_interval(user_id, interval_minutes=300)
         await pin_msg.edit_text(
             f"Batch completed successfully for {cl} messages 🎉\n\n**__Powered by @shuklabots__**",
-            reply_markup=keyboard
         )
         await app.send_message(message.chat.id, "Batch completed successfully! 🎉")
 

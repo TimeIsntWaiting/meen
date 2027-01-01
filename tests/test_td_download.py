@@ -93,14 +93,21 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         self.client.call.assert_awaited_with("deleteFile", file_id=7)
 
     async def test_login(self):
-        prompt = AsyncMock(side_effect=["+123", "1 2 3", "password"])
-        results = []
-        for state in ("WaitTdlibParameters", "WaitPhoneNumber", "WaitCode", "WaitPassword"):
-            results.extend([{"@type": "authorizationState" + state}, {}])
-        self.client.call.side_effect = results + [{"@type": "authorizationStateReady"}, {"id": 10}]
+        prompt = AsyncMock()
+        self.client.call.side_effect = [
+            {"@type": "authorizationStateWaitPhoneNumber"}, {},
+            {"@type": "authorizationStateWaitOtherDeviceConfirmation", "link": "tg://login?token=test"},
+            {"@type": "authorizationStateReady"}, {"id": 10}]
         await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
-        self.client.call.assert_any_await("checkAuthenticationCode", code="123")
-        self.client.call.assert_any_await("checkAuthenticationPassword", password="password")
+        self.client.call.assert_any_await("requestQrCodeAuthentication", other_user_ids=[])
+        prompt.assert_awaited_once_with("tg://login?token=test")
+
+    async def test_no_password_prompt(self):
+        prompt = AsyncMock()
+        self.client.call.return_value = {"@type": "authorizationStateWaitPassword"}
+        with self.assertRaises(PermissionError):
+            await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
+        prompt.assert_not_awaited()
 
     async def test_expired_session_never_prompts(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPhoneNumber"}

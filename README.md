@@ -23,7 +23,7 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - Extract content from both public and private channels/groups.
 - Rename and forward content to other channels or users.
 - extract restricted content from other bots how to use format link like `https://b/botusername(without @)/message_id(get it from plus messenger)`
-- Private chat login via `/login` or `/session`
+- Private chat QR login via `/login` or `/session`
 - Custom captions and thumbnails.
 - Auto-remove default video thumbnails.
 - Delete or replace words in filenames and captions.
@@ -36,7 +36,7 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - **Improved Looping**: Optimized looping for processing multiple files or links, reducing delays and enhancing performance.
 - **Premium Access**: Premium users enjoy faster processing speeds and priority queue management.
 - ads setup shorlink ads token system
-- fast uploader via `SpyLib` using Telethon modules and `mautrix bridge repo`
+- fast uploader via `ShuklaLib` using Telethon modules and `mautrix bridge repo`
 - Directly upload to `topic` in any topic enabled group
 
   
@@ -77,7 +77,6 @@ To run the bot, you'll need to configure a few sensitive variables. Here's how t
 - **`API_HASH`**: Your API Hash from [telegram.org](https://my.telegram.org/auth).
 - **`BOT_TOKEN`**: Get your bot token from [@BotFather](https://t.me/botfather).
 - **`OWNER_ID`**: Use [@missrose_bot](https://t.me/missrose_bot) to get your user ID by sending `/info`.
-- **`CHANNEL_ID`**: The ID of the channel for forced subscription.
 - **`LOG_GROUP`**: A group or channel where the bot logs messages. Forward a message to [@userinfobot](https://t.me/userinfobot) to get your channel/group ID.
 - **`MONGO_DB`** stores settings and login status. Persist the TDLib directory as described in [TDLIB.md](TDLIB.md).
   
@@ -253,9 +252,11 @@ Your credentials can be stolen if pushed to a public repository. Always keep the
      - Fill in the `AD_API` (API key) and `WEBSITE_URL` (short link service domain) in the `config.py`.  
      - **Note**: This feature is optional and only needed if you plan to use the bot for monetizing links.
 
-**5. Spylib Integration**  
-   - **Spylib added**: We have integrated **Spylib** functionality to enhance certain features. Spylib helps improve the bot’s ability to extract and handle content.  
-   - **How to set up**: For details on how to configure **Spylib**, refer to the **Spylib Code Section** in the README for a step-by-step guide.
+**5. Upload methods**
+
+Choose Pyrogram, ShuklaLib (Telethon) or TDLib under /settings → Upload Method.
+Existing preferences carry over. Channel membership is no longer required.
+
 
 **6. Fixed Button Issues**  
    - **Fixed broken button functionality**: There were issues where the bot’s buttons were not responding or clicking properly. This has been resolved, and now the buttons will work as expected.  

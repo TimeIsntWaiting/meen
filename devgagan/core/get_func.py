@@ -34,7 +34,7 @@ from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 from telethon import events, Button
 from devgagan import app, sex as gf
 from devgagan.core.func import *
-from devgagan.core import td_download as td
+from devgagan.core import td_download as td, td_upload
 from devgagan.core.mongo import db as odb
 from devgagantools import fast_upload
 from config import MONGO_DB as MONGODB_CONNECTION_STRING, LOG_GROUP, OWNER_ID, STRING, API_ID, API_HASH
@@ -166,7 +166,7 @@ class ProgressManager:
     def __init__(self):
         self.user_progress: Dict[int, UserProgress] = defaultdict(UserProgress)
     
-    def calculate_progress(self, done: int, total: int, user_id: int, uploader: str = "SpyLib") -> str:
+    def calculate_progress(self, done: int, total: int, user_id: int, uploader: str = "ShuklaLib") -> str:
         user_data = self.user_progress[user_id]
         percent = (done / total) * 100
         progress_bar = "♦" * int(percent // 10) + "◇" * (10 - int(percent // 10))
@@ -504,7 +504,7 @@ class SmartTelegramBot:
                     pass
 
     async def upload_with_telethon(self, file_path: str, user_id: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None, edit_msg=None, orig_thumb: Optional[str] = None, video_meta: Optional[dict] = None):
-        """Upload using Telethon (SpyLib) with enhanced features and original thumbnail/aspect ratio"""
+        """Upload using Telethon (ShuklaLib) with enhanced features and original thumbnail/aspect ratio"""
         try:
             user_id = int(self._telegram_peer(user_id))
             target_chat_id = self._telegram_peer(target_chat_id)
@@ -519,7 +519,7 @@ class SmartTelegramBot:
                 gf, file_path,
                 reply=progress_message,
                 name=clean_filename,
-                progress_bar_function=lambda done, total: self.progress_manager.calculate_progress(done, total, user_id, "SpyLib")
+                progress_bar_function=lambda done, total: self.progress_manager.calculate_progress(done, total, user_id, "ShuklaLib")
             )
             
             await progress_message.delete()
@@ -570,9 +570,9 @@ class SmartTelegramBot:
         except Exception as exc:
             if LOG_GROUP:
                 try:
-                    await app.send_message(self._telegram_peer(LOG_GROUP), f"**SpyLib Upload Failed:** {exc}")
+                    await app.send_message(self._telegram_peer(LOG_GROUP), f"**ShuklaLib Upload Failed:** {exc}")
                 except Exception:
-                    logging.exception("Could not report SpyLib upload failure")
+                    logging.exception("Could not report ShuklaLib upload failure")
             raise
 
         # Delivery already succeeded. A log failure must not trigger a retry.
@@ -589,7 +589,7 @@ class SmartTelegramBot:
                         thumb=thumb_path
                     )
             except Exception:
-                logging.exception("SpyLib delivered the file but could not copy it to LOG_GROUP")
+                logging.exception("ShuklaLib delivered the file but could not copy it to LOG_GROUP")
 
     async def handle_large_file_upload(self, file_path: str, sender: int, edit_msg, caption: str):
         """Handle files larger than 2GB using pro client"""
@@ -700,6 +700,13 @@ class SmartTelegramBot:
                 caption = await self._format_caption_with_custom(msg.caption, sender, custom)
             else:
                 caption = await self.process_user_caption(msg.caption, sender)
+            upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
+            if upload_method == "TDLib" and file_size <= self.config.SIZE_LIMIT:
+                if media_type not in ("voice_note", "video_note", "sticker"):
+                    file_path = await self.file_ops.process_filename(file_path, sender)
+                await td_upload.upload(msg, file_path, target_chat_id, topic_id, caption,
+                                       self.get_thumbnail_path(sender, orig_thumb_path), edit_msg, LOG_GROUP)
+                return
             if media_type in ("voice_note", "video_note", "sticker"):
                 send = {"voice_note": app.send_voice, "video_note": app.send_video_note,
                         "sticker": app.send_sticker}[media_type]
@@ -716,8 +723,6 @@ class SmartTelegramBot:
                 return
             
             # Check file size and handle accordingly
-            upload_method = self.db.get_user_data(sender, "upload_method", "Pyrogram")
-            
             if file_size > self.config.SIZE_LIMIT:
                 free_check = 0
                 if 'chk_user' in globals():
@@ -739,6 +744,8 @@ class SmartTelegramBot:
             else:
                 await self.upload_with_pyrogram(file_path, sender, target_chat_id, caption, topic_id, edit_msg, orig_thumb=orig_thumb_path, video_meta=video_meta)
                     
+        except td.FloodLimit:
+            raise
         except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid) as e:
             await app.edit_message_text(sender, edit_id, "❌ Access denied. Have you joined the channel?")
         except Exception as e:
@@ -826,19 +833,25 @@ async def callback_query_handler(event):
     elif data == b'uploadmethod':
         current_method = telegram_bot.db.get_user_data(user_id, "upload_method", "Pyrogram")
         pyro_check = " ✅" if current_method == "Pyrogram" else ""
+        td_check = " ✅" if current_method == "TDLib" else ""
         tele_check = " ✅" if current_method == "Telethon" else ""
         
         buttons = [
             [Button.inline(f"Pyrogram v2{pyro_check}", b'pyrogram')],
-            [Button.inline(f"ShuklaLib v1 ⚡{tele_check}", b'telethon')]
+            [Button.inline(f"ShuklaLib v1 ⚡{tele_check}", b'telethon')],
+            [Button.inline(f"TDLib{td_check}", b'tdlib')]
         ]
         await event.edit(
             "📤 **Choose Upload Method:**\n\n"
             "**Pyrogram v2:** Standard, reliable uploads\n"
-            "**SpyLib v1 ⚡:** Advanced features, beta version\n\n"
-            "**Note:** SpyLib is built on Telethon and offers enhanced capabilities.",
+            "**ShuklaLib v1 ⚡** uses Telethon.\n"
+            "**TDLib** uploads through the bot account.",
             buttons=buttons
         )
+
+    elif data == b'tdlib':
+        telegram_bot.db.save_user_data(user_id, "upload_method", "TDLib")
+        await event.edit("✅ Upload method set to **TDLib**")
 
     elif data == b'pyrogram':
         telegram_bot.db.save_user_data(user_id, "upload_method", "Pyrogram")

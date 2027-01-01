@@ -1,10 +1,12 @@
 # Telegram downloads
 
-Use /login in a private chat with the bot. /session is an alias. Only use a
-trusted deployment. The bot receives the login replies, including any two-step
-password, and can read your account. It attempts to delete each reply. The
-existing upload pipeline copies results to LOG_GROUP. Use /cancel during login
-to stop. /logout clears local credentials and requests Telegram revocation.
+Use /login or /session privately on a second screen. In Telegram on your
+phone, choose Settings → Devices → Link Desktop Device and scan the QR code.
+The code refreshes during the two-minute login window. Only authorize a trusted
+deployment. This gives the bot access to your Telegram account, and the upload
+pipeline copies results to LOG_GROUP. Never send login codes or passwords.
+If Telegram requests a two-step password, the bot stops. Keep 2FA enabled.
+Use /logout to remove the local session and request revocation.
 Check Telegram Settings → Devices for any remaining sessions, especially after
 a failed logout or a migration from Pyrogram.
 
@@ -21,6 +23,19 @@ or use it as the starting message for /batch. Examples include
 Use the message ID from the signed-in account. The account must have access
 to the source. Message IDs may have gaps.
 
+## Upload options
+
+Under /settings → Upload Method, select Pyrogram (default), ShuklaLib
+(Telethon) or TDLib. TDLib uses the bot token for uploads. The bot must have
+permission to post in both the destination and LOG_GROUP. Larger files still
+use the existing premium or split-file path. A rate limit on a TDLib send
+stops the batch. Check delivery before manually retrying an interrupted send.
+
+Forced subscription is removed. No CHANNEL_ID is needed.
+Review [Telegram Bot Developer Terms](https://telegram.org/tos/bot-developers)
+and [API guidance](https://core.telegram.org/api/obtaining_api_id).
+Use your own API ID and send only authorized content to consenting recipients.
+
 ## Deployment
 
 Use a clean install of requirements.txt. The tdjson wheel runs in the bot
@@ -31,12 +46,12 @@ marker in the existing session field. It cannot restore a lost TDLib database.
 
 Pyrogram session strings and DEFAULT_SESSION are no longer download credentials.
 Existing users must run /login again. Successful login replaces the old MongoDB
-value. The optional STRING for premium uploads and SpyLib uploads are unchanged.
+value. The optional STRING for premium uploads and ShuklaLib uploads are unchanged.
 
 ## Verification
 
 Run python -m unittest discover -s tests -v with requirements installed.
 Before deployment, use a test bot, a private log group and consenting accounts.
-Verify code and two-step login, restart and download from each source above.
-Check a batch, renamed video, caption, original and custom thumbnails, SpyLib
-delivery and log copy. Log out one account and verify the other still works.
+Verify QR approval and refusal of password prompts, restart and download from each source above.
+Check a batch, renamed video, caption, original and custom thumbnails, all three upload methods
+for delivery and log copy. Log out one account and verify the other still works.
