@@ -24,11 +24,11 @@ from pathlib import Path
 from functools import lru_cache, wraps
 from collections import defaultdict
 from dataclasses import dataclass, field
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 import aiofiles
 import pymongo
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message
-from pyrogram.errors import PeerIdInvalid, ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
+from pyrogram.errors import FloodWait, PeerIdInvalid, ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid, RPCError
 from pyrogram.enums import ParseMode
 from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 from telethon import events, Button
@@ -288,6 +288,8 @@ class FileOperations:
         
         tag_str = f" {rename_tag}" if rename_tag else ""
         new_name = f"{name.strip()}{tag_str}.{extension}"
+        if Path(new_name).name != new_name or new_name in (".", ".."):
+            raise ValueError("Rename settings must produce a filename without folders")
         new_path = path.parent / new_name
         
         await asyncio.to_thread(os.rename, file_path, new_path)
@@ -296,8 +298,7 @@ class FileOperations:
     async def split_large_file(self, file_path: str, app_client, sender: int, target_chat_id: int, caption: str, topic_id: Optional[int] = None):
         """Split large files into smaller parts"""
         if not os.path.exists(file_path):
-            await app_client.send_message(sender, "❌ File not found!")
-            return
+            raise FileNotFoundError(file_path)
 
         file_size = os.path.getsize(file_path)
         start_msg = await app_client.send_message(
@@ -314,16 +315,15 @@ class FileOperations:
                     if not chunk:
                         break
 
-                    part_file = f"{base_path.stem}.part{str(part_number).zfill(3)}{base_path.suffix}"
+                    part_file = str(base_path.with_name(f"{base_path.stem}.part{part_number:03d}{base_path.suffix}"))
 
                     async with aiofiles.open(part_file, mode="wb") as part_f:
                         await part_f.write(chunk)
 
                     part_caption = f"{caption}\n\n**Part: {part_number + 1}**" if caption else f"**Part: {part_number + 1}**"
                     
-                    edit_msg = await app_client.send_message(target_chat_id, f"⬆️ Uploading part {part_number + 1}...")
-                    
                     try:
+                        edit_msg = await app_client.send_message(target_chat_id, f"⬆️ Uploading part {part_number + 1}...")
                         result = await app_client.send_document(
                             target_chat_id,
                             document=part_file,
@@ -333,7 +333,8 @@ class FileOperations:
                             progress_args=("╭──────────────╮\n│ **__Pyro Uploader__**\n├────────", edit_msg, time.time())
                         )
                         await copy_to_log(result)
-                        await edit_msg.delete()
+                        with suppress(RPCError):
+                            await edit_msg.delete()
                     finally:
                         if os.path.exists(part_file):
                             os.remove(part_file)
@@ -341,9 +342,9 @@ class FileOperations:
                     part_number += 1
 
         finally:
-            await start_msg.delete()
-            if os.path.exists(file_path):
-                os.remove(file_path)
+            with suppress(RPCError):
+                await start_msg.delete()
+            await self._cleanup_file(file_path)
 
 class SmartTelegramBot:
     """Main bot class with all functionality"""
@@ -517,7 +518,8 @@ class SmartTelegramBot:
             user_id = int(self._telegram_peer(user_id))
             target_chat_id = self._telegram_peer(target_chat_id)
             if edit_msg:
-                await edit_msg.delete()
+                with suppress(RPCError):
+                    await edit_msg.delete()
 
             progress_message = await gf.send_message(user_id, "**__ShuklaLib ⚡ Uploading...__**")
             html_caption = await self.caption_formatter.markdown_to_html(caption)
@@ -530,7 +532,8 @@ class SmartTelegramBot:
                 progress_bar_function=lambda done, total: self.progress_manager.calculate_progress(done, total, user_id, "ShuklaLib")
             )
             
-            await progress_message.delete()
+            with suppress(Exception):
+                await progress_message.delete()
             
             file_type = self.media_processor.get_file_type(file_path)
             attributes = [DocumentAttributeFilename(file_name=clean_filename)]
@@ -658,7 +661,8 @@ class SmartTelegramBot:
                 await app.copy_message(target_chat_id, LOG_GROUP, result.id)
 
         finally:
-            await edit_msg.delete()
+            with suppress(RPCError):
+                await edit_msg.delete()
 
     async def handle_message_download(self, logged_in, sender: int, edit_id: int, msg_link: str, offset: int, message):
         """Main message processing function with enhanced error handling"""
@@ -673,10 +677,12 @@ class SmartTelegramBot:
             public = isinstance(peer, str) and not peer.lstrip("-").isdigit()
             if not logged_in and (not public or story):
                 await app.send_message(sender, "Please /login first.")
-                return
+                return "stop"
             target_chat_str = self.user_chat_ids.get(sender, str(sender))
             target_chat_id, topic_id = self.parse_target_chat(target_chat_str)
-            edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
+            edit_msg = message
+            with suppress(RPCError):
+                edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
             stage = "source lookup"
             async with td.source(sender, logged_in) as source:
                 if peer is None:  # Saved Messages belong to the account that approved the link.
@@ -684,7 +690,7 @@ class SmartTelegramBot:
                 chat_id = await source.resolve(peer)
                 if chat_id in self.db.get_protected_channels():
                     await app.send_message(sender, "❌ This channel is protected.")
-                    return
+                    return "stop"
                 msg = await source.message(chat_id, number + offset, story)
                 media_type = msg.kind
                 if media_type == "text":
@@ -692,13 +698,16 @@ class SmartTelegramBot:
                     if self.db.get_user_data(sender, "forward_text", True):
                         result = await app.send_message(target_chat_id, msg.text, reply_to_message_id=topic_id)
                         await copy_to_log(result)
-                    return
+                        return "sent"
+                    return "skipped"
                 if media_type == "video":
                     video_meta = {k: msg.metadata.get(k, 0) for k in ("width", "height", "duration")}
                     thumb = msg.metadata.get("thumbnail")
                     if thumb:
                         try:
                             orig_thumb_path = await source.thumbnail(thumb["file"])
+                        except td.FloodLimit:
+                            raise
                         except Exception:
                             logging.warning("Original thumbnail unavailable")
                 progress_args = ("**Downloading...**", edit_msg, time.time())
@@ -718,21 +727,20 @@ class SmartTelegramBot:
                     file_path = await self.file_ops.process_filename(file_path, sender)
                 await td_upload.upload(msg, file_path, target_chat_id, topic_id, caption,
                                        self.get_thumbnail_path(sender, orig_thumb_path), edit_msg, LOG_GROUP)
-                return
+                return "sent"
             if media_type in ("voice_note", "video_note", "sticker"):
                 send = {"voice_note": app.send_voice, "video_note": app.send_video_note,
                         "sticker": app.send_sticker}[media_type]
                 result = await send(target_chat_id, file_path, reply_to_message_id=topic_id)
                 await copy_to_log(result)
-                return
+                return "sent"
             file_path = await self.file_ops.process_filename(file_path, sender)
 
             # Handle photos separately
             if media_type == "photo":
                 result = await app.send_photo(target_chat_id, file_path, caption=caption, reply_to_message_id=topic_id)
                 await copy_to_log(result)
-                await edit_msg.delete()
-                return
+                return "sent"
             
             # Check file size and handle accordingly
             if file_size > self.config.SIZE_LIMIT:
@@ -742,13 +750,14 @@ class SmartTelegramBot:
                 
                 if free_check == 1 or not self.pro_client:
                     # Split file for free users or when pro client unavailable
-                    await edit_msg.delete()
+                    with suppress(RPCError):
+                        await edit_msg.delete()
                     await self.file_ops.split_large_file(file_path, app, sender, target_chat_id, caption, topic_id)
-                    return
+                    return "sent"
                 else:
                     # Use 4GB uploader
                     await self.handle_large_file_upload(file_path, sender, edit_msg, caption)
-                    return
+                    return "sent"
             
             # Regular upload
             if upload_method == "Telethon" and gf:
@@ -756,17 +765,21 @@ class SmartTelegramBot:
             else:
                 await self.upload_with_pyrogram(file_path, sender, target_chat_id, caption, topic_id, edit_msg, orig_thumb=orig_thumb_path, video_meta=video_meta)
                     
-        except td.FloodLimit:
+            return "sent"
+        except (td.FloodLimit, FloodWait):
             raise
         except td.LoginRequired:
             await app.send_message(sender, "Your download session is unavailable. Use /login.")
+            return "stop"
         except td.MessageUnavailable:
             await app.send_message(sender, f"Message {number + offset} is missing or inaccessible. "
                                            "Check the link and the connected account's access.")
+            return "skipped"
         except PeerIdInvalid:
             logging.exception("Pyrogram peer lookup failed during %s", stage)
             await app.send_message(sender, "Telegram could not resolve the delivery chat. "
                                            "Check the target ID in /settings and the bot's access.")
+            return "stop"
         except (ChannelBanned, ChannelInvalid, ChannelPrivate, ChatIdInvalid, ChatInvalid):
             await app.send_message(sender, f"Chat access denied during {stage}. Check chat permissions.")
         except Exception:
@@ -779,6 +792,7 @@ class SmartTelegramBot:
             if orig_thumb_path:
                 await self.file_ops._cleanup_file(orig_thumb_path)
             gc.collect()
+        return "failed"
 
     async def _format_caption_with_custom(self, original_caption: str, sender: int, custom_caption: str) -> str:
         """Format caption with user preferences"""
@@ -1059,7 +1073,7 @@ async def lock_channel_handler(event):
 # Main message handler function (integration point with existing get_msg function)
 async def get_msg(logged_in, sender, edit_id, msg_link, i, message):
     """Main integration function - enhanced version of original get_msg"""
-    await telegram_bot.handle_message_download(logged_in, sender, edit_id, msg_link, i, message)
+    return await telegram_bot.handle_message_download(logged_in, sender, edit_id, msg_link, i, message)
 
 print("✅ Smart Telegram Bot initialized successfully!")
 print(f"📊 Features loaded:")

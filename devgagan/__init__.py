@@ -20,6 +20,7 @@ from pyrogram.enums import ParseMode
 from config import API_ID, API_HASH, BOT_TOKEN, STRING, MONGO_DB
 from telethon.sync import TelegramClient
 from motor.motor_asyncio import AsyncIOMotorClient
+from .core.mongo.startup import ensure_token_index
 
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
@@ -55,18 +56,9 @@ tclient = AsyncIOMotorClient(MONGO_DB)
 tdb = tclient["telegram_bot"]  # Your database
 token = tdb["tokens"]  # Your tokens collection
 
-async def create_ttl_index():
-    """Ensure the TTL index exists for the `tokens` collection."""
-    await token.create_index("expires_at", expireAfterSeconds=0)
-
-# Run the TTL index creation when the bot starts
-async def setup_database():
-    await create_ttl_index()
-    print("MongoDB TTL index created.")
-
 async def restrict_bot():
     global BOT_ID, BOT_NAME, BOT_USERNAME
-    await setup_database()
+    await ensure_token_index(token)
     await app.start()
     getme = await app.get_me()
     BOT_ID = getme.id

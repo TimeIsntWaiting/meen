@@ -110,7 +110,8 @@ def prepare_thumb(thumb, directory):
 
 async def upload(msg, path, chat, topic, caption, thumb, status, log_group):
     bot = await td.client()
-    await status.edit("Uploading with TDLib…")
+    with suppress(Exception):
+        await status.edit("Uploading with TDLib…")
     await open_chat(bot, chat)
     formatted = {"@type": "formattedText", "text": caption or "", "entities": []}
     if caption:
@@ -130,8 +131,16 @@ async def upload(msg, path, chat, topic, caption, thumb, status, log_group):
         sent = await asyncio.wait_for(deliver(bot, chat, payload, topic, path, status), 7200)
     if log_group and str(chat) != str(log_group):
         try:
-            dest = int(log_group)
-            await open_chat(bot, dest)
+            if str(log_group).removeprefix("-").isdigit():
+                dest = int(log_group)
+                await open_chat(bot, dest)
+            else:
+                public = await bot.call("searchPublicChat", username=log_group.lstrip("@"))
+                if public["type"]["@type"] != "chatTypeSupergroup":
+                    raise ValueError("LOG_GROUP must be a group or channel")
+                dest = public["id"]
+                if dest == chat:
+                    return
             copy = {"@type": "inputMessageForwarded", "from_chat_id": chat,
                     "message_id": sent["id"], "copy_options": {"@type": "messageCopyOptions",
                                                              "send_copy": True}}

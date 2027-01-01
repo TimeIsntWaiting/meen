@@ -13,6 +13,7 @@
 # More readable 
 # ---------------------------------------------------
 
+import logging
 import time
 import random
 import string
@@ -24,7 +25,9 @@ from devgagan.core.get_func import get_msg
 from devgagan.core import td_download as td
 from devgagan.core.func import *
 from devgagan.core.mongo import db
-from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, ListenerTimeout, RPCError
+from contextlib import suppress
+from collections import Counter
 from datetime import datetime, timedelta
 import subprocess
 from devgagan.modules.shrink import is_user_verified
@@ -35,18 +38,15 @@ async def generate_random_name(length=8):
 
 users_loop = {}
 interval_set = {}
-batch_mode = {}
 
-async def process_and_upload_link(logged_in, user_id, msg_id, link, retry_count, message):
+
+async def process_and_upload_link(logged_in, user_id, msg, link, offset):
     try:
-        await get_msg(logged_in, user_id, msg_id, link, retry_count, message)
-        try:
-            await app.delete_messages(user_id, msg_id)
-        except Exception:
-            pass
-        await asyncio.sleep(15)
+        return await get_msg(logged_in, user_id, msg.id, link, offset, msg)
     finally:
-        pass
+        with suppress(RPCError):
+            await msg.delete()
+
 
 # Function to check if the user can proceed
 async def check_interval(user_id, freecheck):
@@ -79,53 +79,49 @@ async def set_interval(user_id, interval_minutes=45):
 async def single_link(_, message):
     user_id = message.chat.id
 
-    # Check batch mode
-    if user_id in batch_mode:
-        return
-
-    # Check if user is already in a loop
-    if users_loop.get(user_id, False):
-        await message.reply(
-            "You already have an ongoing process. Please wait for it to finish or cancel it with /cancel."
-        )
-        return
+    if user_id in users_loop:
+        return await message.reply("A request is already running. Use /cancel to stop a batch.")
 
     # Check freemium limits
-    if await chk_user(message, user_id) == 1 and FREEMIUM_LIMIT == 0 and user_id not in OWNER_ID and not await is_user_verified(user_id):
+    freecheck = await chk_user(message, user_id)
+    if freecheck == 1 and FREEMIUM_LIMIT == 0 and user_id not in OWNER_ID and not await is_user_verified(user_id):
         await message.reply("Freemium service is currently not available. Upgrade to premium for access.")
         return
 
     # Check cooldown
-    can_proceed, response_message = await check_interval(user_id, await chk_user(message, user_id))
+    can_proceed, response_message = await check_interval(user_id, freecheck)
     if not can_proceed:
         await message.reply(response_message)
         return
 
-    # Add user to the loop
-    users_loop[user_id] = True
-
-    link = message.text if "tg://openmessage" in message.text else get_link(message.text)
-    msg = await message.reply("Processing...")
+    if user_id in users_loop:
+        return
+    users_loop[user_id] = "single"
     try:
+        text = message.text or message.caption or ""
+        link = message.matches[0].group(0) if message.matches else text.strip()
         logged_in = await has_td_session(user_id)
-        if await is_normal_tg_link(link):
-            await process_and_upload_link(logged_in, user_id, msg.id, link, 0, message)
+        if 't.me/+' in link:
+            if not logged_in:
+                return await message.reply("Please /login first.")
+            async with td.account(user_id) as account:
+                await account.call("joinChatByInviteLink", invite_link=link)
+            return await message.reply("Successfully joined the Channel")
+        if not logged_in and "t.me/b/" in link:
+            return await message.reply("Please /login first.")
+        msg = await message.reply("Processing...")
+        outcome = await process_and_upload_link(logged_in, user_id, msg, link, 0)
+        if outcome == "sent":
             await set_interval(user_id, interval_minutes=45)
-        else:
-            await process_special_links(logged_in, user_id, msg, link)
-            
     except td.FloodLimit as exc:
         await message.reply(str(exc))
     except FloodWait as fw:
-        await msg.edit_text(f'Try again after {fw.value} seconds due to floodwait from Telegram.')
-    except Exception as e:
-        await msg.edit_text(f"Link: `{link}`\n\n**Error:** {str(e)}")
+        await message.reply(f"Telegram rate limit. Try again after {fw.value} seconds.")
+    except Exception:
+        logging.exception("Single request failed")
+        await message.reply("Request failed. Check the link and source access.")
     finally:
-        users_loop[user_id] = False
-        try:
-            await msg.delete()
-        except Exception:
-            pass
+        users_loop.pop(user_id, None)
 
 
 async def has_td_session(user_id):
@@ -133,39 +129,28 @@ async def has_td_session(user_id):
     return bool(data and data.get("session") == "tdlib" and td.user_path(user_id).is_dir())
 
 
-async def is_normal_tg_link(link: str) -> bool:
-    """Check if the link is a standard Telegram link."""
-    special_identifiers = ['t.me/+', 't.me/c/', 't.me/b/', 'tg://openmessage']
-    return 't.me/' in link and not any(x in link for x in special_identifiers)
-    
-async def process_special_links(logged_in, user_id, msg, link):
-    if not logged_in:
-        return await app.send_message(user_id, "Please /login first.")
-    if 't.me/+' in link:
-        async with td.account(user_id) as account:
-            await account.call("joinChatByInviteLink", invite_link=link)
-        result = "Successfully joined the Channel"
-        await app.send_message(user_id, result)
-        return
-    special_patterns = ['t.me/c/', 't.me/b/', '/s/', 'tg://openmessage']
-    if any(sub in link for sub in special_patterns):
-        await process_and_upload_link(logged_in, user_id, msg.id, link, 0, msg)
-        await set_interval(user_id, interval_minutes=45)
-        return
-    await msg.edit_text("Invalid link...")
-
-
 @app.on_message(filters.command("batch") & filters.private)
 async def batch_link(_, message):
     user_id = message.chat.id
-    # Check if a batch process is already running
-    if users_loop.get(user_id, False):
-        await app.send_message(
-            message.chat.id,
-            "You already have a batch process running. Please wait for it to complete."
-        )
-        return
+    if user_id in users_loop:
+        return await message.reply("A request is already running.")
+    users_loop[user_id] = "batch"
+    try:
+        await run_batch(message, user_id)
+    except ListenerTimeout:
+        await message.reply("Batch input timed out. Send /batch to restart.")
+    except td.FloodLimit as exc:
+        await message.reply(str(exc))
+    except FloodWait as exc:
+        await message.reply(f"Batch stopped. Telegram requested a wait of {exc.value} seconds.")
+    except Exception:
+        logging.exception("Batch failed")
+        await message.reply("Batch stopped. Check the last progress update.")
+    finally:
+        users_loop.pop(user_id, None)
 
+
+async def run_batch(message, user_id):
     freecheck = await chk_user(message, user_id)
     if freecheck == 1 and FREEMIUM_LIMIT == 0 and user_id not in OWNER_ID and not await is_user_verified(user_id):
         await message.reply("Freemium service is currently not available. Upgrade to premium for access.")
@@ -175,10 +160,12 @@ async def batch_link(_, message):
 
     # Start link input
     for attempt in range(3):
-        start = await app.ask(message.chat.id, "Please send the start link.\n\n> Maximum tries 3")
-        start_id = (start.text or start.caption or "").strip()
+        start = await app.ask(message.chat.id, "Please send the start link.\n\n> Maximum tries 3", timeout=120)
+        start_id = (start.text or start.caption or "").strip() if start else ""
+        if start_id == "/cancel" or users_loop.get(user_id) != "batch":
+            return await message.reply("Batch cancelled.")
         try:
-            _, cs, _ = td.parse_link(start_id, user_id)
+            peer, cs, story = td.parse_link(start_id, None)
             if cs > 0:
                 break
         except (IndexError, KeyError, ValueError):
@@ -190,9 +177,12 @@ async def batch_link(_, message):
 
     # Number of messages input
     for attempt in range(3):
-        num_messages = await app.ask(message.chat.id, f"How many messages do you want to process?\n> Max limit {max_batch_size}")
+        num_messages = await app.ask(message.chat.id, f"How many messages do you want to process?\n> Max limit {max_batch_size}", timeout=120)
+        count = (num_messages.text or "").strip() if num_messages else ""
+        if count == "/cancel" or users_loop.get(user_id) != "batch":
+            return await message.reply("Batch cancelled.")
         try:
-            cl = int((num_messages.text or "").strip())
+            cl = int(count)
             if 1 <= cl <= max_batch_size:
                 break
             raise ValueError()
@@ -211,56 +201,51 @@ async def batch_link(_, message):
         await message.reply(response_message)
         return
         
-    pin_msg = await app.send_message(
-        user_id,
-        f"Batch process started ⚡\nProcessing: 0/{cl}\n\n**Powered by  @shuklabots**",
-    )
-    await pin_msg.pin(both_sides=True)
+    logged_in = await has_td_session(user_id)
+    if not logged_in and (story or not isinstance(peer, str) or peer.lstrip("-").isdigit() or "t.me/b/" in start_id):
+        return await message.reply("Please /login first.")
 
-    users_loop[user_id] = True
-    try:
-        logged_in = await has_td_session(user_id)
-        if not logged_in and not await is_normal_tg_link(start_id):
-            await app.send_message(user_id, "Please /login first.")
-            return
-        for offset in range(cl):
-            if not users_loop.get(user_id):
-                return
-            msg = await app.send_message(user_id, "Processing...")
-            await process_and_upload_link(logged_in, user_id, msg.id, start_id, offset, message)
-            await pin_msg.edit_text(
-                f"Batch process started ⚡\nProcessing: {offset + 1}/{cl}\n\n**Powered by @shuklabots**",
-            )
+    progress = await app.send_message(user_id, f"Batch started. Processing 0/{cl}")
+    with suppress(RPCError):
+        await progress.pin(both_sides=True)
 
+    counts = Counter()
+    for offset in range(cl):
+        if users_loop.get(user_id) != "batch":
+            break
+        msg = await app.send_message(user_id, "Processing...")
+        try:
+            result = await process_and_upload_link(logged_in, user_id, msg, start_id, offset)
+        except td.FloodLimit as exc:
+            await message.reply(str(exc))
+            break
+        except FloodWait as exc:
+            await message.reply(f"Telegram requested a wait of {exc.value} seconds.")
+            break
+        counts["failed" if result == "stop" else result] += 1
+        if result == "stop":
+            break
+        with suppress(RPCError):
+            await progress.edit_text(f"Processing {offset + 1}/{cl} · Sent {counts['sent']}")
+        if offset + 1 < cl and users_loop.get(user_id) == "batch":
+            await asyncio.sleep(15)
+
+    if counts["sent"]:
         await set_interval(user_id, interval_minutes=300)
-        await pin_msg.edit_text(
-            f"Batch completed successfully for {cl} messages 🎉\n\n**__Powered by @shuklabots__**",
-        )
-        await app.send_message(message.chat.id, "Batch completed successfully! 🎉")
+    remaining = cl - sum(counts.values())
+    title = "Batch stopped" if remaining else "Batch finished"
+    summary = (f"{title}. Sent {counts['sent']} · Skipped {counts['skipped']} · "
+               f"Failed {counts['failed']} · Remaining {remaining}")
+    try:
+        await progress.edit_text(summary)
+    except RPCError:
+        await message.reply(summary)
 
-    except Exception as e:
-        await app.send_message(message.chat.id, f"Error: {e}")
-    finally:
-        users_loop.pop(user_id, None)
 
 @app.on_message(filters.command("cancel"))
 async def stop_batch(_, message):
     user_id = message.chat.id
-
-    # Check if there is an active batch process for the user
-    if user_id in users_loop and users_loop[user_id]:
-        users_loop[user_id] = False  # Set the loop status to False
-        await app.send_message(
-            message.chat.id, 
-            "Batch processing has been stopped successfully. You can start a new batch now if you want."
-        )
-    elif user_id in users_loop and not users_loop[user_id]:
-        await app.send_message(
-            message.chat.id, 
-            "The batch process was already stopped. No active batch to cancel."
-        )
-    else:
-        await app.send_message(
-            message.chat.id, 
-            "No active batch processing is running to cancel."
-        )
+    if users_loop.get(user_id) == "batch":
+        users_loop[user_id] = "stopping"
+        return await message.reply("Stopping the batch after the current item.")
+    await message.reply("No active batch to cancel.")

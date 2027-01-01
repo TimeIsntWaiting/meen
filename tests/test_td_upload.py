@@ -88,3 +88,13 @@ class Uploads(unittest.IsolatedAsyncioTestCase):
         for kind in ("audio", "document", "photo", "animation", "voice_note", "video_note", "sticker"):
             payload = up.content(kind, self.path, {}, {}, None)
             self.assertEqual(payload[kind][kind]["@type"], "inputFileLocal")
+
+    async def test_status_error_and_public_log_group(self):
+        self.status.edit.side_effect = RuntimeError("status unavailable")
+        self.bot.call.side_effect = [
+            {}, {"id": 17}, {"type": {"@type": "chatTypeSupergroup"}, "id": -1001234567890},
+            {"id": 18}]
+        with patch.object(up.td, "client", return_value=self.bot):
+            await up.upload(self.msg, self.path, 123, None, "", None, self.status, "@logchannel")
+        self.bot.call.assert_any_await("searchPublicChat", username="logchannel")
+        self.assertEqual(self.bot.call.await_args.kwargs["chat_id"], -1001234567890)

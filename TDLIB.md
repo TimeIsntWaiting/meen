@@ -28,6 +28,10 @@ or use it as the starting message for /batch. Examples include
 - Personal chat — tg://openmessage?user_id=12345&message_id=42
 - Saved Messages — tg://openmessage?user_id=me&message_id=42
 
+Batch results show sent, skipped, failed and remaining items. Missing messages
+and text disabled in settings count as skipped. Use /cancel during input or
+between transfers. The current transfer can finish before the batch stops.
+
 Use the message ID from the signed-in account. The account must have access
 to the source. Message IDs may have gaps.
 
@@ -55,6 +59,15 @@ marker in the existing session field and the connected user ID in td_account_id.
 Pyrogram session strings and DEFAULT_SESSION are no longer download credentials.
 Existing users must run /login again. Successful login replaces the old MongoDB
 value. The optional STRING for premium uploads and ShuklaLib uploads are unchanged.
+
+## Troubleshooting
+
+- For a peer error, check the destination in /settings. Use a signed numeric
+  chat ID and an optional /topic number. Confirm that the bot can post there.
+  For LOG_GROUP use the numeric group ID or a public channel username.
+- The startup index check retries temporary MongoDB connection and DNS errors
+  after 2, 5 and 10 seconds. If lookup keeps failing, check the cluster status,
+  the hostname in MONGO_DB and the server DNS resolver before restarting.
 
 ## Verification
 
