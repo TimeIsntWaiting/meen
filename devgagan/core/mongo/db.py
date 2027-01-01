@@ -79,10 +79,12 @@ async def remove_replace(user_id):
     await db.update_one({"_id": user_id}, {"$set": {"replace_txt": None, "to_replace": None}})
  
 async def remove_session(user_id):
+    from devgagan.core.td_download import unlink_user
+    await unlink_user(user_id)
     await db.update_one({"_id": user_id}, {"$set": {"session": None}})
 async def remove_channel(user_id):
     await db.update_one({"_id": user_id}, {"$set": {"chat_id": None}})
 async def delete_session(user_id):
-    """Delete the session associated with the given user_id from the database."""
+    from devgagan.core.td_download import unlink_user
+    await unlink_user(user_id)
     await db.update_one({"_id": user_id}, {"$unset": {"session": ""}})
- 
