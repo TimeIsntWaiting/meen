@@ -93,21 +93,64 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         self.client.call.assert_awaited_with("deleteFile", file_id=7)
 
     async def test_login(self):
-        prompt = AsyncMock()
+        auth = Obj(
+            phone=AsyncMock(return_value="+919876543210"),
+            code=AsyncMock(return_value="12345"),
+            password=AsyncMock(return_value="secret"),
+            notify=AsyncMock(),
+        )
         self.client.call.side_effect = [
             {"@type": "authorizationStateWaitPhoneNumber"}, {},
-            {"@type": "authorizationStateWaitOtherDeviceConfirmation", "link": "tg://login?token=test"},
+            {"@type": "authorizationStateWaitCode"}, {},
+            {"@type": "authorizationStateWaitPassword", "password_hint": "pet"}, {},
             {"@type": "authorizationStateReady"}, {"id": 10}]
-        await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
-        self.client.call.assert_any_await("requestQrCodeAuthentication", other_user_ids=[])
-        prompt.assert_awaited_once_with("tg://login?token=test")
+        await self.client.authorize(1, "hash", self.root, expected_id=10, auth=auth)
+        self.client.call.assert_any_await("setAuthenticationPhoneNumber", phone_number="+919876543210")
+        self.client.call.assert_any_await("checkAuthenticationCode", code="12345")
+        self.client.call.assert_any_await("checkAuthenticationPassword", password="secret")
+        auth.password.assert_awaited_once_with("pet")
 
-    async def test_no_password_prompt(self):
-        prompt = AsyncMock()
+    async def test_login_waits_for_state_transition_and_retries(self):
+        auth = Obj(
+            phone=AsyncMock(return_value="+919876543210"),
+            code=AsyncMock(side_effect=["11111", "12345"]),
+            password=AsyncMock(side_effect=["wrong", "right"]),
+            notify=AsyncMock(),
+        )
+        self.client.call.side_effect = [
+            {"@type": "authorizationStateWaitPhoneNumber"}, {},
+            {"@type": "authorizationStateWaitPhoneNumber"},
+            {"@type": "authorizationStateWaitCode"},
+            td.TDError("checkAuthenticationCode", 400, "PHONE_CODE_INVALID"),
+            {"@type": "authorizationStateWaitCode"}, {},
+            {"@type": "authorizationStateWaitPassword"},
+            td.TDError("checkAuthenticationPassword", 400, "PASSWORD_HASH_INVALID"),
+            {"@type": "authorizationStateWaitPassword"}, {},
+            {"@type": "authorizationStateReady"}, {"id": 10}]
+        with patch.object(td.asyncio, "sleep", AsyncMock()):
+            await self.client.authorize(1, "hash", self.root, expected_id=10, auth=auth)
+        self.assertEqual(auth.phone.await_count, 1)
+        self.assertEqual(auth.code.await_count, 2)
+        self.assertEqual(auth.password.await_count, 2)
+        self.assertEqual(auth.notify.await_count, 2)
+
+    async def test_login_expired_code(self):
+        auth = Obj(
+            phone=AsyncMock(return_value="+919876543210"),
+            code=AsyncMock(return_value="12345"),
+            password=AsyncMock(),
+            notify=AsyncMock(),
+        )
+        self.client.call.side_effect = [
+            {"@type": "authorizationStateWaitCode"},
+            td.TDError("checkAuthenticationCode", 400, "PHONE_CODE_EXPIRED")]
+        with self.assertRaises(td.LoginExpired):
+            await self.client.authorize(1, "hash", self.root, expected_id=10, auth=auth)
+
+    async def test_no_password_prompt_without_auth(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPassword"}
         with self.assertRaises(td.TwoStepRequired):
-            await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
-        prompt.assert_not_awaited()
+            await self.client.authorize(1, "hash", self.root, expected_id=10)
 
     async def test_expired_session_never_prompts(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPhoneNumber"}
@@ -129,12 +172,12 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
             td.user_path(10).mkdir(parents=True)
             td.user_path(11).mkdir()
             factory.return_value.authorize.return_value = 10
-            async with td.account(10, AsyncMock()):
+            async with td.account(10, Obj()):
                 pass
             db.set_session.assert_awaited_once_with(10, 10)
             async with td.account(10):
                 factory.return_value.authorize.assert_awaited_with(
-                    1, "hash", td.user_path(10), expected_id=10, prompt=None)
+                    1, "hash", td.user_path(10), expected_id=10, auth=None)
             await td.unlink_user(10)
             factory.return_value.close.assert_awaited_with(logout=True)
             self.assertFalse(td.user_path(10).exists())
@@ -164,7 +207,7 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
                 patch.object(td, "TDClient", return_value=instance):
             td.user_path(10).mkdir(parents=True)
             with self.assertRaises(asyncio.CancelledError):
-                async with td.account(10, AsyncMock()):
+                async with td.account(10, Obj()):
                     self.fail("cancelled login must not yield a client")
             instance.close.assert_any_await(logout=True)
             db.clear_session_record.assert_awaited_once_with(10)
@@ -179,7 +222,7 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         self.client.call.assert_any_await("loadChats", limit=100,
                                           chat_list={"@type": "chatListArchive"})
 
-    async def test_secondary_requires_approval_and_stays_bound(self):
+    async def test_any_account_allowed_without_approval_and_stays_bound(self):
         db = AsyncMock()
         db.get_data.return_value = {}
         modules = {"config": Obj(API_ID=1, API_HASH="hash"), "devgagan.core.mongo": Obj(db=db)}
@@ -187,21 +230,14 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         instance.authorize.return_value = 22
         with patch.dict("sys.modules", modules), patch.object(Path, "home", return_value=self.root), \
                 patch.object(td, "TDClient", return_value=instance):
-            with self.assertRaises(PermissionError):
-                async with td.account(10, AsyncMock(), AsyncMock(return_value=False)):
-                    self.fail("Unapproved account was allowed")
-            instance.close.assert_any_await(logout=True)
-            db.set_session.assert_not_awaited()
             td.user_path(10).mkdir(parents=True)
-            confirm = AsyncMock(return_value=True)
-            async with td.account(10, AsyncMock(), confirm):
+            async with td.account(10, Obj()):
                 pass
-            confirm.assert_awaited_once_with(22)
             db.set_session.assert_awaited_once_with(10, 22)
             db.get_data.return_value = {"session": "tdlib", "td_account_id": 22}
             async with td.account(10):
                 instance.authorize.assert_awaited_with(
-                    1, "hash", td.user_path(10), expected_id=22, prompt=None)
+                    1, "hash", td.user_path(10), expected_id=22, auth=None)
             await td.unlink_user(10)
             instance.close.assert_awaited_with(logout=True)
             self.assertFalse(td.user_path(10).exists())

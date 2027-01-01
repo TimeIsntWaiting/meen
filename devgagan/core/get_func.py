@@ -685,7 +685,7 @@ class SmartTelegramBot:
                 edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
             stage = "source lookup"
             async with td.source(sender, logged_in) as source:
-                if peer is None:  # Saved Messages belong to the account that approved the link.
+                if peer is None:  # Saved Messages belong to the logged-in account.
                     peer = source.account_id
                 chat_id = await source.resolve(peer)
                 if chat_id in self.db.get_protected_channels():

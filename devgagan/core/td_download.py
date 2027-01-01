@@ -28,6 +28,23 @@ class TwoStepRequired(RuntimeError):
     pass
 
 
+class LoginCancelled(RuntimeError):
+    pass
+
+
+class LoginExpired(RuntimeError):
+    pass
+
+
+class TDError(RuntimeError):
+    def __init__(self, method, code, message=""):
+        self.method = method
+        self.code = code
+        self.message = message
+        detail = f": {message}" if message else ""
+        super().__init__(f"TDLib {method} failed ({code}){detail}")
+
+
 class FloodLimit(RuntimeError):
     """Stop the batch instead of repeatedly submitting limited requests."""
 
@@ -97,7 +114,7 @@ class TDClient:
             if result["@type"] == "error" and result["code"] == 404 and method in ("getMessage", "getStory"):
                 raise MessageUnavailable("Message unavailable")
             if result["@type"] == "error":
-                raise RuntimeError(f"TDLib {method} failed ({result['code']})")
+                raise TDError(method, result["code"], result.get("message", ""))
             return result
         finally:
             self.pending.pop(key, None)
@@ -107,13 +124,23 @@ class TDClient:
         root = Path.home() / ".local" / "share" / "meen" / str(bot_id)
         await self.authorize(api_id, api_hash, root, bot_id, token=token)
 
-    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, prompt=None):
+    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, auth=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        last_link = None
-        deadline = time.monotonic() + (120 if prompt else 15)
+        deadline = time.monotonic() + (900 if auth else 15)
+        submitted = None
+        submitted_at = 0.0
+        attempts = {"phone": 0, "code": 0, "password": 0}
+        max_attempts = 3
         while time.monotonic() < deadline:
-            auth = await self.call("getAuthorizationState")
-            state = auth["@type"]
+            state_info = await self.call("getAuthorizationState")
+            state = state_info["@type"]
+            if submitted is not None:
+                if state == submitted:
+                    if time.monotonic() - submitted_at > 15:
+                        raise TimeoutError("TDLib login timed out")
+                    await asyncio.sleep(0.2)
+                    continue
+                submitted = None
             if state == "authorizationStateWaitTdlibParameters":
                 await self.call("setTdlibParameters", database_directory=str(root),
                                 use_file_database=True, use_chat_info_database=not bool(token),
@@ -123,17 +150,73 @@ class TDClient:
             elif state == "authorizationStateWaitPhoneNumber":
                 if token:
                     await self.call("checkAuthenticationBotToken", token=token)
-                elif prompt:
-                    await self.call("requestQrCodeAuthentication", other_user_ids=[])
+                elif auth:
+                    attempts["phone"] += 1
+                    if attempts["phone"] > max_attempts:
+                        raise LoginExpired("Too many invalid phone numbers. Please use /login again.")
+                    phone = await auth.phone()
+                    try:
+                        await self.call("setAuthenticationPhoneNumber", phone_number=phone)
+                    except TDError as exc:
+                        detail = exc.message.upper()
+                        if "PHONE_NUMBER_INVALID" in detail:
+                            if attempts["phone"] >= max_attempts:
+                                raise LoginExpired("Invalid phone number. Please use /login again.") from exc
+                            await auth.notify("Invalid phone number. Please try again.")
+                            continue
+                        if "PHONE_NUMBER_BANNED" in detail:
+                            raise LoginExpired("This phone number is banned on Telegram.") from exc
+                        raise
+                    submitted = state
+                    submitted_at = time.monotonic()
                 else:
                     raise LoginRequired("No authorized TDLib user session")
-            elif prompt and state == "authorizationStateWaitOtherDeviceConfirmation":
-                if auth["link"] != last_link:
-                    last_link = auth["link"]
-                    await prompt(last_link)
-                await asyncio.sleep(1)
+            elif state == "authorizationStateWaitCode":
+                if not auth:
+                    raise LoginRequired("No authorized TDLib user session")
+                attempts["code"] += 1
+                if attempts["code"] > max_attempts:
+                    raise LoginExpired("Too many invalid login codes. Please use /login again.")
+                code = await auth.code()
+                try:
+                    await self.call("checkAuthenticationCode", code=code)
+                except TDError as exc:
+                    detail = exc.message.upper()
+                    if "PHONE_CODE_INVALID" in detail or "PHONE_CODE_EMPTY" in detail:
+                        if attempts["code"] >= max_attempts:
+                            raise LoginExpired("Invalid login code. Please use /login again.") from exc
+                        await auth.notify("Invalid login code. Please try again.")
+                        continue
+                    if "PHONE_CODE_EXPIRED" in detail:
+                        raise LoginExpired("Login code expired. Please use /login again.") from exc
+                    raise
+                submitted = state
+                submitted_at = time.monotonic()
             elif state == "authorizationStateWaitPassword":
-                raise TwoStepRequired("Telegram requires a password")
+                if not auth:
+                    raise TwoStepRequired("Telegram requires a password")
+                attempts["password"] += 1
+                if attempts["password"] > max_attempts:
+                    raise LoginExpired("Too many incorrect passwords. Please use /login again.")
+                password = await auth.password(state_info.get("password_hint", ""))
+                try:
+                    await self.call("checkAuthenticationPassword", password=password)
+                except TDError as exc:
+                    detail = exc.message.upper()
+                    if "PASSWORD_HASH_INVALID" in detail or "PASSWORD_EMPTY" in detail:
+                        if attempts["password"] >= max_attempts:
+                            raise LoginExpired("Incorrect password. Please use /login again.") from exc
+                        await auth.notify("Incorrect password. Please try again.")
+                        continue
+                    raise
+                submitted = state
+                submitted_at = time.monotonic()
+            elif state in ("authorizationStateWaitEmailAddress", "authorizationStateWaitEmailCode"):
+                raise LoginExpired("Telegram requires email verification, which is not supported by /login.")
+            elif state == "authorizationStateWaitRegistration":
+                raise LoginExpired("This phone number is not registered on Telegram. Please register in the official Telegram app first.")
+            elif state == "authorizationStateWaitPremiumPurchase":
+                raise LoginExpired("Telegram requires an additional verification step in the official Telegram app.")
             elif state == "authorizationStateReady":
                 me = await self.call("getMe")
                 if expected_id is not None and me["id"] != expected_id:
@@ -297,30 +380,27 @@ async def unlink_user(sender, clear_record=None):
 
 
 @asynccontextmanager
-async def account(sender, prompt=None, confirm=None):
+async def account(sender, auth=None):
     from config import API_ID, API_HASH
     from devgagan.core.mongo import db
     async with user_lock(sender):
         root = user_path(sender)
         record = await db.get_data(sender) or {}
-        if not prompt:
+        if not auth:
             if not root.is_dir() or not record or record.get("session") != "tdlib":
                 raise LoginRequired("Please /login first")
         instance = TDClient()
-        if prompt:
+        if auth:
             authenticating.add(sender)
         try:
             expected = record.get("td_account_id", sender)
             active = await instance.authorize(API_ID, API_HASH, root,
-                                              expected_id=None if prompt else expected, prompt=prompt)
-            if prompt:
-                if active != sender and not (record.get("session") == "tdlib" and active == expected):
-                    if not confirm or not await confirm(active):
-                        raise PermissionError("Secondary account did not approve")
+                                              expected_id=None if auth else expected, auth=auth)
+            if auth:
                 await db.set_session(sender, active)
             yield instance
         except BaseException:
-            if prompt:
+            if auth:
                 try:
                     await instance.close(logout=True)
                 finally:

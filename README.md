@@ -23,13 +23,12 @@ see our live bot kn telegram to check the features [Advance Content Saver Bot](h
 - Extract content from both public and private channels/groups.
 - Rename and forward content to other channels or users.
 - extract restricted content from other bots how to use format link like `https://b/botusername(without @)/message_id(get it from plus messenger)`
-- Private chat QR login via `/login` or `/session`
+- Private chat login via `/login` or `/session` (phone number, login code, optional 2FA password)
 - Custom captions and thumbnails.
 - Auto-remove default video thumbnails.
 - Delete or replace words in filenames and captions.
 - Auto-pin messages if enabled.
 - download yt/insta/Twitter/fb ect normal ytdlp supported sites that supports best format
-- Link your secondary account via QR and confirm with `/approve`.
 - **Supports 4GB file uploads**: The bot can handle large file uploads, up to 4GB in size.
 - file splitter if not premium string
 - **Enhanced Timer**: Distinct timers for free and paid users to limit usage and improve service.
