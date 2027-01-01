@@ -33,6 +33,7 @@ from telethon.tl.types import DocumentAttributeVideo, DocumentAttributeFilename
 from telethon import events, Button
 from devgagan import app, sex as gf
 from devgagan.core.func import *
+from devgagan.core.td_download import download_media as download_source
 from devgagan.core.mongo import db as odb
 from devgagantools import fast_upload
 from config import MONGO_DB as MONGODB_CONNECTION_STRING, LOG_GROUP, OWNER_ID, STRING, API_ID, API_HASH
@@ -260,6 +261,9 @@ class FileOperations:
         if file_path and os.path.exists(file_path):
             try:
                 await asyncio.to_thread(os.remove, file_path)
+                parent = Path(file_path).parent
+                if parent.name.startswith("meen-td-"):
+                    parent.rmdir()
             except Exception as e:
                 print(f"Error removing file {file_path}: {e}")
     
@@ -729,8 +733,8 @@ class SmartTelegramBot:
             edit_msg = await app.edit_message_text(sender, edit_id, "**📥 Downloading...**")
             
             progress_args = ("╭──────────────╮\n│ **__Downloading...__**\n├────────", edit_msg, time.time())
-            file_path = await userbot.download_media(
-                msg, file_name=filename, progress=progress_bar, progress_args=progress_args
+            file_path = await download_source(
+                app, userbot, msg, filename, progress_bar, progress_args
             )
             
             # Process caption and filename
@@ -909,7 +913,7 @@ class SmartTelegramBot:
         
         try:
             # Try direct copy first
-            msg = await app_client.get_messages(chat_id, message_id)
+            msg = bot_message = await app_client.get_messages(chat_id, message_id)
             custom_caption = self.user_caption_prefs.get(str(sender), "")
             final_caption = await self._format_caption_with_custom(msg.caption or '', sender, custom_caption)
 
@@ -982,7 +986,9 @@ class SmartTelegramBot:
                             orig_thumb_path = None
 
                 progress_args = ("Downloading...", edit_msg, time.time())
-                file_path = await userbot.download_media(msg, progress=progress_bar, progress_args=progress_args)
+                file_path = await download_source(
+                    app_client, userbot, msg, None, progress_bar, progress_args, bot_message
+                )
                 file_path = await self.file_ops.process_filename(file_path, sender)
 
                 filename, file_size, media_type = self.media_processor.get_media_info(msg)
