@@ -14,7 +14,6 @@
 
 from pyrogram import filters, Client
 from devgagan import app
-from devgagan.core.td_download import linked_account, user_path
 import random
 import os
 import asyncio
@@ -70,54 +69,12 @@ async def clear_db(client, message):
         await message.reply("✅ Logged out with flag -m")
         
     
-async def tdlib_status(user_id, account):
-    if os.getenv("MEEN_DOWNLOAD_BACKEND", "tdlib").lower() != "tdlib":
-        return "TDLib is disabled on this server. Downloads use Pyrogram."
-    if not user_path(user_id).is_dir():
-        return (
-            "TDLib needs a separate sign-in for private channels. On your own trusted "
-            "server, run this in the Meen folder as the bot's Linux user:\n"
-            f"<code>python3 td_login.py --sender {int(user_id)}</code>\n"
-            "Enter TDLib codes and passwords only in that terminal. "
-            "Then use /login tdlib to verify. Pyrogram is available meanwhile."
-        )
-    try:
-        async with linked_account(user_id, account):
-            return "✅ TDLib account verified for private downloads. Pyrogram remains available as fallback."
-    except Exception:
-        return ("TDLib could not verify this account. Check the linked session on your server "
-                "and retry /login tdlib. Downloads can still use Pyrogram.")
-
-
-async def check_tdlib_login(message):
-    user_id = message.from_user.id
-    data = await db.get_data(user_id)
-    if not data or not data.get("session"):
-        await message.reply("Sign in with /login first.")
-        return
-    account = Client("td_check", api_id, api_hash, in_memory=True, session_string=data["session"])
-    try:
-        if not await account.connect():
-            await message.reply("Your Pyrogram login expired. Use /login again.")
-            return
-        status = await tdlib_status(user_id, account)
-    except Exception:
-        status = "Could not check the current login. Please try again later."
-    finally:
-        if account.is_connected:
-            await account.disconnect()
-    await message.reply(status)
-
-
 @app.on_message(filters.private & filters.command("login"))
 async def generate_session(_, message):
     joined = await subscribe(_, message)
     if joined == 1:
         return
         
-    if len(message.command) > 1 and message.command[1].lower() == "tdlib":
-        return await check_tdlib_login(message)
-
     # user_checked = await chk_user(message, message.from_user.id)
     # if user_checked == 1:
         # return
@@ -170,8 +127,5 @@ async def generate_session(_, message):
             return
     string_session = await client.export_session_string()
     await db.set_session(user_id, string_session)
-    try:
-        status = await tdlib_status(user_id, client)
-    finally:
-        await client.disconnect()
-    await message.reply("✅ Login successful!\n\n" + status)
+    await client.disconnect()
+    await otp_code.reply("✅ Login successful!")
