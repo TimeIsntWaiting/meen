@@ -78,3 +78,57 @@ class Downloads(unittest.IsolatedAsyncioTestCase):
         with patch.dict(td.os.environ, MEEN_DOWNLOAD_BACKEND="pyrogram"):
             self.assertEqual(await self.run_download(), "fallback")
             self.bot.get_messages.assert_not_awaited()
+
+    async def test_private_channel_uses_linked_user(self):
+        self.msg.chat.id = -1001234567890
+        self.msg.video.file_size = 4
+        native = {"id": 71, "remote": {"unique_id": "same"}}
+        post = {"chat_id": self.msg.chat.id, "content": {"video": {"video": native}}}
+        self.client.call.side_effect = [{"message": None}, {}, {"message": post}]
+        with patch.object(td, "user_path") as path, patch.object(td, "linked_account") as linked, \
+                patch.object(td, "_transfer", return_value="private") as transfer:
+            path.return_value.is_dir.return_value = True
+            linked.return_value.__aenter__.return_value = self.client
+            result = await td.download_media(self.bot, self.user, self.msg, "film.mp4",
+                                             self.progress, (), sender=123)
+            self.assertEqual(result, "private")
+            linked.assert_called_once_with(123, self.user)
+            transfer.assert_awaited_once_with(self.client, self.msg.video, "video", "film.mp4",
+                                              self.progress, (), native)
+            self.bot.get_messages.assert_not_awaited()
+            self.assertEqual(self.client.call.await_args_list[0].kwargs["url"],
+                             "https://t.me/c/1234567890/42")
+
+    async def test_different_account_is_rejected(self):
+        self.client.call.side_effect = [{"@type": "authorizationStateReady"}, {"id": 777}]
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "account mismatch"):
+                await self.client.authorize(1, "hash", Path(tmp), expected_id=999)
+
+    async def test_channel_changed_file(self):
+        self.msg.chat.id = -1001234567890
+        changed = {"remote": {"unique_id": "other"}}
+        self.client.call.return_value = {"message": {
+            "chat_id": self.msg.chat.id, "content": {"video": {"video": changed}}}}
+        with self.assertRaisesRegex(ValueError, "file changed"):
+            await self.client.channel_file(self.msg, "video", self.msg.video)
+
+    async def test_expired_session_never_prompts_in_bot(self):
+        self.client.call.return_value = {"@type": "authorizationStateWaitPhoneNumber"}
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaisesRegex(RuntimeError, "local sign-in"):
+                await self.client.authorize(1, "hash", Path(tmp), expected_id=123)
+
+    async def test_two_factor_terminal(self):
+        states = ["WaitTdlibParameters", "WaitPhoneNumber", "WaitCode", "WaitPassword", "Ready"]
+        replies = []
+        for state in states:
+            replies.extend([{"@type": "authorizationState" + state}, {}])
+        replies[-1] = {"id": 123}
+        self.client.call.side_effect = replies
+        with tempfile.TemporaryDirectory() as tmp:
+            result = await self.client.authorize(1, "hash", Path(tmp), prompt=lambda _: "test")
+            self.assertEqual(result, 123)
+            methods = [c.args[0] for c in self.client.call.await_args_list]
+            self.assertIn("checkAuthenticationPassword", methods)
+            self.assertNotIn("checkAuthenticationBotToken", methods)
