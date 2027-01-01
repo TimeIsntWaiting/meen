@@ -61,6 +61,8 @@ async def get_seconds(time_string):
         return value * 86400 * 365
     else:
         return 0
+from devgagan.core.progress import humanbytes as _humanbytes, tracker as _progress_tracker
+
 PROGRESS_BAR = """\n
 │ **__Completed:__** {1}/{2}
 │ **__Bytes:__** {0}%
@@ -68,49 +70,27 @@ PROGRESS_BAR = """\n
 │ **__ETA:__** {4}
 ╰─────────────────────╯
 """
+
+
 async def progress_bar(current, total, ud_type, message, start):
+    if not message:
+        return
+    chat_id = getattr(getattr(message, "chat", None), "id", None)
+    msg_id = getattr(message, "id", None)
+    key = (chat_id, msg_id) if msg_id is not None else id(message)
+    if not _progress_tracker.should_update(key, current, total):
+        return
+    text = _progress_tracker.render(ud_type, current, total, start, key=key)
+    try:
+        await message.edit(text=text)
+    except FloodWait as fw:
+        _progress_tracker.record_backoff(key, getattr(fw, "value", 5))
+    except Exception:
+        pass
 
-    now = time.time()
-    diff = now - start
-    if round(diff % 10.00) == 0 or current == total:
-
-        percentage = current * 100 / total
-        speed = current / diff
-        elapsed_time = round(diff) * 1000
-        time_to_completion = round((total - current) / speed) * 1000
-        estimated_total_time = elapsed_time + time_to_completion
-
-        elapsed_time = TimeFormatter(milliseconds=elapsed_time)
-        estimated_total_time = TimeFormatter(milliseconds=estimated_total_time)
-
-        progress = "{0}{1}".format(
-            ''.join(["♦" for i in range(math.floor(percentage / 10))]),
-            ''.join(["◇" for i in range(10 - math.floor(percentage / 10))]))
-
-        tmp = progress + PROGRESS_BAR.format( 
-            round(percentage, 2),
-            humanbytes(current),
-            humanbytes(total),
-            humanbytes(speed),
-
-            estimated_total_time if estimated_total_time != '' else "0 s"
-        )
-        try:
-            await message.edit(
-                text="{}\n│ {}".format(ud_type, tmp),)             
-        except:
-            pass
 
 def humanbytes(size):
-    if not size:
-        return ""
-    power = 2**10
-    n = 0
-    Dic_powerN = {0: ' ', 1: 'K', 2: 'M', 3: 'G', 4: 'T'}
-    while size > power:
-        size /= power
-        n += 1
-    return str(round(size, 2)) + " " + Dic_powerN[n] + 'B'
+    return _humanbytes(size)
 
 def TimeFormatter(milliseconds: int) -> str:
     seconds, milliseconds = divmod(int(milliseconds), 1000)

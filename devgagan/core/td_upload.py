@@ -7,6 +7,9 @@ from pathlib import Path
 
 from PIL import Image
 
+import time
+
+from . import progress as _progress
 from . import td_download as td
 
 
@@ -54,6 +57,8 @@ async def deliver(bot, chat, payload, topic=None, path=None, status=None):
     if topic:
         options["topic_id"] = {"@type": "messageTopicForum", "forum_topic_id": topic}
     bot.send_updates.add(receive)
+    progress_key = ("td_upload", chat, id(queue))
+    started = time.time()
     try:
         pending = await bot.call("sendMessage", chat_id=chat, input_message_content=payload, **options)
         state = pending.get("sending_state")
@@ -65,14 +70,19 @@ async def deliver(bot, chat, payload, topic=None, path=None, status=None):
         previous = 0
         while True:
             try:
-                update = await asyncio.wait_for(queue.get(), 10)
+                update = await asyncio.wait_for(queue.get(), 3)
             except asyncio.TimeoutError:
                 if bot.closed.is_set():
                     raise RuntimeError("TDLib closed during send")
-                if status and size and uploaded > previous:
+                if status and size and uploaded > previous and _progress.tracker.should_update(progress_key, uploaded, size):
                     previous = uploaded
-                    with suppress(Exception):
-                        await status.edit(f"Uploading with TDLib… {min(100, uploaded * 100 // size)}%")
+                    text = _progress.tracker.render("**📤 Uploading (TDLib)...**", uploaded, size, started, key=progress_key)
+                    try:
+                        await status.edit(text)
+                    except Exception as exc:
+                        wait = getattr(exc, "value", None)
+                        if isinstance(wait, (int, float)) and wait > 0:
+                            _progress.tracker.record_backoff(progress_key, wait)
                 continue
             if update["old_message_id"] != pending["id"]:
                 continue
@@ -80,6 +90,7 @@ async def deliver(bot, chat, payload, topic=None, path=None, status=None):
                 failed(update)
             return update["message"]
     finally:
+        _progress.tracker.clear(progress_key)
         bot.send_updates.discard(receive)
 
 

@@ -65,78 +65,68 @@ async def is_user_verified(user_id):
  
 @app.on_message(filters.command("start"))
 async def token_handler(client, message):
-    """Handle the /token command."""
-    chat_id = "save_restricted_content_bots"
-    msg = await app.get_messages(chat_id, 796)
+    """Handle /start and /start <token> deep links without external channel dependencies."""
     user_id = message.chat.id
     if len(message.command) <= 1:
-        image_url = "https://i.postimg.cc/v8q8kGyz/startimg-1.jpg"
-        premium = InlineKeyboardButton("Get Premium", url="https://t.me/shuklaXDBot")   
-        keyboard = InlineKeyboardMarkup([
-            [premium]    
-        ])
-         
-        await message.reply_photo(
-            msg.photo.file_id,
-            caption=(
-                "Hi 👋 Welcome, Wanna intro...?\n\n"
-                "✳️ I can save posts from channels or groups where forwarding is off. I can download videos/audio from YT, INSTA, ... social platforms\n"
-                "✳️ Simply send the post link of a public channel. For private channels, do /login. Send /help to know more."
-            ),
-            reply_markup=keyboard
-        )
-        return  
- 
-    param = message.command[1] if len(message.command) > 1 else None
+        from devgagan.modules.start import send_home
+        await send_home(client, message)
+        return
+
+    param = message.command[1]
     freecheck = await chk_user(message, user_id)
     if freecheck != 1:
         await message.reply("You are a premium user no need of token 😉")
         return
- 
-     
+
     if param:
         if user_id in Param and Param[user_id] == param:
-             
             await token.insert_one({
                 "user_id": user_id,
                 "param": param,
                 "created_at": datetime.utcnow(),
                 "expires_at": datetime.utcnow() + timedelta(hours=3),
             })
-            del Param[user_id]   
+            del Param[user_id]
             await message.reply("✅ You have been verified successfully! Enjoy your session for next 3 hours.")
             return
-        else:
-            await message.reply("❌ Invalid or expired verification link. Please generate a new token.")
-            return
- 
+        await message.reply("❌ Invalid or expired verification link. Please generate a new token.")
+
+
 @app.on_message(filters.command("token"))
 async def smart_handler(client, message):
     user_id = message.chat.id
-     
+
     freecheck = await chk_user(message, user_id)
     if freecheck != 1:
         await message.reply("You are a premium user no need of token 😉")
         return
     if await is_user_verified(user_id):
         await message.reply("✅ Your free session is already active enjoy!")
-    else:
-         
-        param = await generate_random_param()
-        Param[user_id] = param   
- 
-         
-        deep_link = f"https://t.me/{client.me.username}?start={param}"
- 
-         
-        shortened_url = await get_shortened_url(deep_link)
-        if not shortened_url:
-            await message.reply("❌ Failed to generate the token link. Please try again.")
-            return
- 
-         
-        button = InlineKeyboardMarkup(
-            [[InlineKeyboardButton("Verify the token now...", url=shortened_url)]]
-        )
-        await message.reply("Click the button below to verify your free access token: \n\n> What will you get ? \n1. No time bound upto 3 hours \n2. Batch command limit will be FreeLimit + 20 \n3. All functions unlocked", reply_markup=button)
- 
+        return
+
+    param = await generate_random_param()
+    Param[user_id] = param
+
+    username = getattr(getattr(client, "me", None), "username", None)
+    if not username:
+        username = (await client.get_me()).username
+    deep_link = f"https://t.me/{username}?start={param}"
+
+    shortened_url = await get_shortened_url(deep_link)
+    if not shortened_url:
+        await message.reply("❌ Failed to generate the token link. Please try again.")
+        return
+
+    from devgagan.core.ui import btn, send_styled
+    text = (
+        "🎫 <b>Free Access Token</b>\n\n"
+        "Click the button below to verify your free access token:\n"
+        "• No cooldown for 3 hours\n"
+        "• Batch limit unlocked (FreeLimit + 20)\n"
+        "• All functions enabled"
+    )
+    rows = [
+        [btn("✅ Verify Token Now", url=shortened_url, style="success")],
+        [btn("🏠 Home", callback_data="ui_home", style="primary")],
+    ]
+    await send_styled(client, user_id, text, rows, reply_to_message_id=getattr(message, "id", None))
