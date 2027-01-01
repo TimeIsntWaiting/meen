@@ -39,11 +39,9 @@ async def replace_caption(user_id, replace_txt, to_replace):
     else:
         await db.insert_one({"_id": user_id, "replace_txt": replace_txt, "to_replace": to_replace})
 async def set_session(user_id, session):
-    data = await get_data(user_id)
-    if data and data.get("_id"):
-        await db.update_one({"_id": user_id}, {"$set": {"session": session}})
-    else:
-        await db.insert_one({"_id": user_id, "session": session})
+    await db.update_one({"_id": user_id}, {"$set": {"session": session}}, upsert=True)
+
+
 async def clean_words(user_id, new_clean_words):
     data = await get_data(user_id)
     if data and data.get("_id"):
@@ -78,13 +76,18 @@ async def remove_caption(user_id):
 async def remove_replace(user_id):
     await db.update_one({"_id": user_id}, {"$set": {"replace_txt": None, "to_replace": None}})
  
+async def clear_session_record(user_id):
+    await db.update_one({"_id": user_id}, {"$unset": {"session": ""}})
+
+
 async def remove_session(user_id):
     from devgagan.core.td_download import unlink_user
-    await unlink_user(user_id)
-    await db.update_one({"_id": user_id}, {"$set": {"session": None}})
+    await unlink_user(user_id, clear_session_record)
+
+
 async def remove_channel(user_id):
     await db.update_one({"_id": user_id}, {"$set": {"chat_id": None}})
+
+
 async def delete_session(user_id):
-    from devgagan.core.td_download import unlink_user
-    await unlink_user(user_id)
-    await db.update_one({"_id": user_id}, {"$unset": {"session": ""}})
+    await remove_session(user_id)

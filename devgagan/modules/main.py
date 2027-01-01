@@ -17,15 +17,15 @@ import time
 import random
 import string
 import asyncio
-from pyrogram import filters, Client
-from devgagan import app, userrbot
-from config import API_ID, API_HASH, FREEMIUM_LIMIT, PREMIUM_LIMIT, OWNER_ID, DEFAULT_SESSION
+from pyrogram import filters
+from devgagan import app
+from config import FREEMIUM_LIMIT, PREMIUM_LIMIT, OWNER_ID
 from devgagan.core.get_func import get_msg
+from devgagan.core import td_download as td
 from devgagan.core.func import *
 from devgagan.core.mongo import db
 from pyrogram.errors import FloodWait
 from datetime import datetime, timedelta
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 import subprocess
 from devgagan.modules.shrink import is_user_verified
 async def generate_random_name(length=8):
@@ -37,9 +37,9 @@ users_loop = {}
 interval_set = {}
 batch_mode = {}
 
-async def process_and_upload_link(userbot, user_id, msg_id, link, retry_count, message):
+async def process_and_upload_link(logged_in, user_id, msg_id, link, retry_count, message):
     try:
-        await get_msg(userbot, user_id, msg_id, link, retry_count, message)
+        await get_msg(logged_in, user_id, msg_id, link, retry_count, message)
         try:
             await app.delete_messages(user_id, msg_id)
         except Exception:
@@ -73,14 +73,14 @@ async def set_interval(user_id, interval_minutes=45):
     
 
 @app.on_message(
-    filters.regex(r'https?://(?:www\.)?t\.me/[^\s]+|tg://openmessage\?user_id=\w+&message_id=\d+')
+    filters.regex(r'https?://(?:www\.)?t\.me/[^\s]+|tg://openmessage\?(?:user_id|chat_id)=-?\w+&message_id=\d+')
     & filters.private
 )
 async def single_link(_, message):
     user_id = message.chat.id
 
-    # Check subscription and batch mode
-    if await subscribe(_, message) == 1 or user_id in batch_mode:
+    # Check batch mode
+    if user_id in batch_mode:
         return
 
     # Check if user is already in a loop
@@ -106,16 +106,18 @@ async def single_link(_, message):
 
     link = message.text if "tg://openmessage" in message.text else get_link(message.text)
     msg = await message.reply("Processing...")
-    userbot = await initialize_userbot(user_id)
     try:
+        logged_in = await has_td_session(user_id)
         if await is_normal_tg_link(link):
-            await process_and_upload_link(userbot, user_id, msg.id, link, 0, message)
+            await process_and_upload_link(logged_in, user_id, msg.id, link, 0, message)
             await set_interval(user_id, interval_minutes=45)
         else:
-            await process_special_links(userbot, user_id, msg, link)
+            await process_special_links(logged_in, user_id, msg, link)
             
+    except td.FloodLimit as exc:
+        await message.reply(str(exc))
     except FloodWait as fw:
-        await msg.edit_text(f'Try again after {fw.x} seconds due to floodwait from Telegram.')
+        await msg.edit_text(f'Try again after {fw.value} seconds due to floodwait from Telegram.')
     except Exception as e:
         await msg.edit_text(f"Link: `{link}`\n\n**Error:** {str(e)}")
     finally:
@@ -126,28 +128,9 @@ async def single_link(_, message):
             pass
 
 
-async def initialize_userbot(user_id): # this ensure the single startup .. even if logged in or not
+async def has_td_session(user_id):
     data = await db.get_data(user_id)
-    if data and data.get("session"):
-        try:
-            device = 'iPhone 16 Pro' # added gareebi text
-            userbot = Client(
-                "userbot",
-                api_id=API_ID,
-                api_hash=API_HASH,
-                device_model=device,
-                session_string=data.get("session")
-            )
-            await userbot.start()
-            return userbot
-        except Exception:
-            await app.send_message(user_id, "Login Expired re do login")
-            return None
-    else:
-        if DEFAULT_SESSION:
-            return userrbot
-        else:
-            return None
+    return bool(data and data.get("session") == "tdlib" and td.user_path(user_id).is_dir())
 
 
 async def is_normal_tg_link(link: str) -> bool:
@@ -155,16 +138,18 @@ async def is_normal_tg_link(link: str) -> bool:
     special_identifiers = ['t.me/+', 't.me/c/', 't.me/b/', 'tg://openmessage']
     return 't.me/' in link and not any(x in link for x in special_identifiers)
     
-async def process_special_links(userbot, user_id, msg, link):
-    if userbot is None:
-        return await msg.edit_text("Try logging in to the bot and try again.")
+async def process_special_links(logged_in, user_id, msg, link):
+    if not logged_in:
+        return await app.send_message(user_id, "Please /login first.")
     if 't.me/+' in link:
-        result = await userbot_join(userbot, link)
-        await msg.edit_text(result)
+        async with td.account(user_id) as account:
+            await account.call("joinChatByInviteLink", invite_link=link)
+        result = "Successfully joined the Channel"
+        await app.send_message(user_id, result)
         return
     special_patterns = ['t.me/c/', 't.me/b/', '/s/', 'tg://openmessage']
     if any(sub in link for sub in special_patterns):
-        await process_and_upload_link(userbot, user_id, msg.id, link, 0, msg)
+        await process_and_upload_link(logged_in, user_id, msg.id, link, 0, msg)
         await set_interval(user_id, interval_minutes=45)
         return
     await msg.edit_text("Invalid link...")
@@ -172,9 +157,6 @@ async def process_special_links(userbot, user_id, msg, link):
 
 @app.on_message(filters.command("batch") & filters.private)
 async def batch_link(_, message):
-    join = await subscribe(_, message)
-    if join == 1:
-        return
     user_id = message.chat.id
     # Check if a batch process is already running
     if users_loop.get(user_id, False):
@@ -195,10 +177,12 @@ async def batch_link(_, message):
     for attempt in range(3):
         start = await app.ask(message.chat.id, "Please send the start link.\n\n> Maximum tries 3")
         start_id = start.text.strip()
-        s = start_id.split("/")[-1]
-        if s.isdigit():
-            cs = int(s)
-            break
+        try:
+            _, cs, _ = td.parse_link(start_id, user_id)
+            if cs > 0:
+                break
+        except (IndexError, KeyError, ValueError):
+            pass
         await app.send_message(message.chat.id, "Invalid link. Please send again ...")
     else:
         await app.send_message(message.chat.id, "Maximum attempts exceeded. Try later.")
@@ -227,63 +211,30 @@ async def batch_link(_, message):
         await message.reply(response_message)
         return
         
-    join_button = InlineKeyboardButton("Join Channel", url="https://t.me/shuklabots")
-    keyboard = InlineKeyboardMarkup([[join_button]])
     pin_msg = await app.send_message(
         user_id,
         f"Batch process started ⚡\nProcessing: 0/{cl}\n\n**Powered by  @shuklabots**",
-        reply_markup=keyboard
     )
     await pin_msg.pin(both_sides=True)
 
     users_loop[user_id] = True
     try:
-        normal_links_handled = False
-        userbot = await initialize_userbot(user_id)
-        # Handle normal links first
-        for i in range(cs, cs + cl):
-            if user_id in users_loop and users_loop[user_id]:
-                url = f"{'/'.join(start_id.split('/')[:-1])}/{i}"
-                link = get_link(url)
-                # Process t.me links (normal) without userbot
-                if 't.me/' in link and not any(x in link for x in ['t.me/b/', 't.me/c/', 'tg://openmessage']):
-                    msg = await app.send_message(message.chat.id, f"Processing...")
-                    await process_and_upload_link(userbot, user_id, msg.id, link, 0, message)
-                    await pin_msg.edit_text(
-                        f"Batch process started ⚡\nProcessing: {i - cs + 1}/{cl}\n\n**__Powered by  @shuklabots__**",
-                        reply_markup=keyboard
-                    )
-                    normal_links_handled = True
-        if normal_links_handled:
-            await set_interval(user_id, interval_minutes=300)
-            await pin_msg.edit_text(
-                f"Batch completed successfully for {cl} messages 🎉\n\n**__Powered by  @shuklabots__**",
-                reply_markup=keyboard
-            )
-            await app.send_message(message.chat.id, "Batch completed successfully! 🎉")
+        logged_in = await has_td_session(user_id)
+        if not logged_in and not await is_normal_tg_link(start_id):
+            await app.send_message(user_id, "Please /login first.")
             return
-            
-        # Handle special links with userbot
-        for i in range(cs, cs + cl):
-            if not userbot:
-                await app.send_message(message.chat.id, "Login in bot first ...")
-                users_loop[user_id] = False
+        for offset in range(cl):
+            if not users_loop.get(user_id):
                 return
-            if user_id in users_loop and users_loop[user_id]:
-                url = f"{'/'.join(start_id.split('/')[:-1])}/{i}"
-                link = get_link(url)
-                if any(x in link for x in ['t.me/b/', 't.me/c/']):
-                    msg = await app.send_message(message.chat.id, f"Processing...")
-                    await process_and_upload_link(userbot, user_id, msg.id, link, 0, message)
-                    await pin_msg.edit_text(
-                        f"Batch process started ⚡\nProcessing: {i - cs + 1}/{cl}\n\n**__Powered by @shuklabots__**",
-                        reply_markup=keyboard
-                    )
+            msg = await app.send_message(user_id, "Processing...")
+            await process_and_upload_link(logged_in, user_id, msg.id, start_id, offset, message)
+            await pin_msg.edit_text(
+                f"Batch process started ⚡\nProcessing: {offset + 1}/{cl}\n\n**Powered by @shuklabots**",
+            )
 
         await set_interval(user_id, interval_minutes=300)
         await pin_msg.edit_text(
             f"Batch completed successfully for {cl} messages 🎉\n\n**__Powered by @shuklabots__**",
-            reply_markup=keyboard
         )
         await app.send_message(message.chat.id, "Batch completed successfully! 🎉")
 

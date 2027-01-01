@@ -1,4 +1,4 @@
-"""TDLib downloads for linked users and the bot. Uploads stay on their existing clients."""
+"""TDLib client for linked users and the bot."""
 import asyncio
 import itertools
 import json
@@ -8,9 +8,16 @@ from pathlib import Path
 import shutil
 import tempfile
 import time
+from types import SimpleNamespace
+from weakref import WeakValueDictionary
+from urllib.parse import parse_qs, urlsplit
 from contextlib import asynccontextmanager, suppress
 
 log = logging.getLogger(__name__)
+
+
+class FloodLimit(RuntimeError):
+    """Stop the batch instead of repeatedly submitting limited requests."""
 
 
 class TDClient:
@@ -25,6 +32,7 @@ class TDClient:
         tdjson.td_execute(b'{"@type":"setLogVerbosityLevel","new_verbosity_level":0}')
         self.client = tdjson.td_create_client_id()
         self.pending = {}
+        self.send_updates = set()
         self.ids = itertools.count(1)
         self.closed = asyncio.Event()
         TDClient.clients[self.client] = self
@@ -43,6 +51,9 @@ class TDClient:
             owner = cls.clients.get(data.get("@client_id"))
             if not owner:
                 continue
+            if data["@type"] in ("updateMessageSendSucceeded", "updateMessageSendFailed", "updateFile"):
+                for callback in owner.send_updates:
+                    callback(data)
             future = owner.pending.get(data.get("@extra"))
             if future and not future.done():
                 future.set_result(data)
@@ -58,6 +69,7 @@ class TDClient:
             except Exception:
                 if not logout:
                     raise
+                log.warning("Remote logout unconfirmed. Check Telegram Settings > Devices.")
                 await self.call("close")
             await asyncio.wait_for(self.closed.wait(), 20)
 
@@ -68,6 +80,8 @@ class TDClient:
             query = {"@type": method, "@extra": key, **params}
             self.native.td_send(self.client, json.dumps(query).encode())
             result = await asyncio.wait_for(future, 15)
+            if result["@type"] == "error" and result["code"] == 429:
+                raise FloodLimit("Telegram rate limit. Try again later.")
             if result["@type"] == "error":
                 raise RuntimeError(f"TDLib {method} failed ({result['code']})")
             return result
@@ -79,10 +93,13 @@ class TDClient:
         root = Path.home() / ".local" / "share" / "meen" / str(bot_id)
         await self.authorize(api_id, api_hash, root, bot_id, token=token)
 
-    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None):
+    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, prompt=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
-        for _ in range(30):
-            state = (await self.call("getAuthorizationState"))["@type"]
+        last_link = None
+        deadline = time.monotonic() + (120 if prompt else 15)
+        while time.monotonic() < deadline:
+            auth = await self.call("getAuthorizationState")
+            state = auth["@type"]
             if state == "authorizationStateWaitTdlibParameters":
                 await self.call("setTdlibParameters", database_directory=str(root),
                                 use_file_database=True, use_chat_info_database=not bool(token),
@@ -92,8 +109,17 @@ class TDClient:
             elif state == "authorizationStateWaitPhoneNumber":
                 if token:
                     await self.call("checkAuthenticationBotToken", token=token)
+                elif prompt:
+                    await self.call("requestQrCodeAuthentication", other_user_ids=[])
                 else:
                     raise RuntimeError("No authorized TDLib user session")
+            elif prompt and state == "authorizationStateWaitOtherDeviceConfirmation":
+                if auth["link"] != last_link:
+                    last_link = auth["link"]
+                    await prompt(last_link)
+                await asyncio.sleep(1)
+            elif state == "authorizationStateWaitPassword":
+                raise PermissionError("Telegram requires a password")
             elif state == "authorizationStateReady":
                 me = await self.call("getMe")
                 if expected_id is not None and me["id"] != expected_id:
@@ -103,39 +129,56 @@ class TDClient:
                 await asyncio.sleep(0.2)
         raise TimeoutError("TDLib login timed out")
 
-    async def channel_file(self, msg, kind, media):
-        """Resolve a channel post in this user's own TDLib session."""
-        chat = str(msg.chat.id)
-        if not chat.startswith("-100"):
-            return None
-        link = f"https://t.me/c/{chat[4:]}/{int(msg.id)}"
-        for attempt in range(2):
-            try:
-                info = await self.call("getMessageLinkInfo", url=link)
-                post = info.get("message")
-                if post:
-                    break
-            except RuntimeError:
-                pass
-            if attempt:
-                return None
-            # Populate channel access information on the first session startup.
-            with suppress(RuntimeError):
-                await self.call("loadChats", limit=100)
-        if post["chat_id"] != int(chat):
-            raise ValueError("Unexpected source chat")
-        obj = post["content"].get(kind)
-        if not obj:
-            raise ValueError("Message media changed")
-        files = [size["photo"] for size in obj["sizes"]] if kind == "photo" else [obj[kind]]
-        for file in files:
-            if file["remote"]["unique_id"] == media.file_unique_id:
-                return file
-        raise ValueError("Message file changed")
+    async def resolve(self, chat):
+        if isinstance(chat, str) and not chat.lstrip("-").isdigit():
+            result = await self.call("searchPublicChat", username=chat.lstrip("@"))
+            if self is _client and result["type"]["@type"] != "chatTypeSupergroup":
+                raise RuntimeError("Please /login for personal chats")
+            return result["id"]
+        chat = int(chat)
+        # New sessions must discover peers and access hashes before getMessage.
+        for archive in (False, True):
+            for _ in range(100):
+                try:
+                    return (await self.call("getChat", chat_id=chat))["id"]
+                except FloodLimit:
+                    raise
+                except RuntimeError:
+                    try:
+                        await self.call("loadChats", limit=100, chat_list={
+                            "@type": "chatListArchive" if archive else "chatListMain"})
+                    except FloodLimit:
+                        raise
+                    except RuntimeError:
+                        break
+        if chat > 0:
+            return (await self.call("createPrivateChat", user_id=chat, force=False))["id"]
+        raise RuntimeError("Chat inaccessible")
 
-    async def download(self, media, destination, progress, args, remote=None):
-        if remote is None:
-            remote = await self.call("getRemoteFile", remote_file_id=media.file_id)
+    async def message(self, peer, number, story=False):
+        if story:
+            post = await self.call("getStory", story_poster_chat_id=peer,
+                                   story_id=number, only_local=False)
+        else:
+            # Telegram server message IDs occupy the high bits in TDLib.
+            post = await self.call("getMessage", chat_id=peer, message_id=number << 20)
+            if post["chat_id"] != peer or post["id"] != number << 20:
+                raise ValueError("Unexpected Telegram message")
+        content = post["content"]
+        formatted = post.get("caption") or content.get("caption") or content.get("text") or {}
+        text = formatted.get("text", "")
+        if formatted.get("entities"):
+            text = (await self.call("getMarkdownText", text=formatted))["text"]
+        return source_message(content, text)
+
+    async def transfer(self, msg, filename=None, progress=None, args=()):
+        return await _transfer(self, msg.file, msg.kind, filename, progress, args, msg.file.remote)
+
+    async def thumbnail(self, remote):
+        media = SimpleNamespace(file_size=remote["size"])
+        return await _transfer(self, media, "photo", "thumb.jpg", None, (), remote)
+
+    async def download(self, media, destination, progress, args, remote):
         file_id = remote["id"]
         async with self.locks[file_id % len(self.locks)]:
             complete = False
@@ -150,7 +193,7 @@ class TDClient:
                     total = media.file_size or data["size"]
                     if done != previous:
                         previous, last_change = done, time.monotonic()
-                        if done and total:
+                        if done and total and progress:
                             with suppress(Exception):
                                 await progress(done, total, *args)
                     if local["is_downloading_completed"]:
@@ -185,7 +228,7 @@ async def client():
     async with _login_lock:
         if time.monotonic() < _retry_after:
             raise RuntimeError("TDLib temporarily unavailable")
-        if _client is None:
+        if _client is None or _client.closed.is_set():
             from config import API_ID, API_HASH, BOT_TOKEN
             instance = TDClient()
             try:
@@ -199,7 +242,8 @@ async def client():
         return _client
 
 
-_user_locks = {}
+_user_locks = WeakValueDictionary()
+authenticating = set()
 
 
 def user_path(sender):
@@ -210,18 +254,20 @@ def user_lock(sender):
     return _user_locks.setdefault(int(sender), asyncio.Lock())
 
 
-async def unlink_user(sender):
+async def unlink_user(sender, clear_record=None):
     root = user_path(sender)
-    if not root.is_dir():
-        return
     async with user_lock(sender):
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            Path(f"session_{int(sender)}.session{suffix}").unlink(missing_ok=True)
         if not root.is_dir():
+            if clear_record:
+                await clear_record(sender)
             return
         from config import API_ID, API_HASH
         instance = None
         try:
             instance = TDClient()
-            await instance.authorize(API_ID, API_HASH, root)
+            await instance.authorize(API_ID, API_HASH, root, expected_id=sender)
             await instance.close(logout=True)
         except Exception:
             log.warning("TDLib remote logout unconfirmed. Check Telegram Settings > Devices.")
@@ -231,30 +277,43 @@ async def unlink_user(sender):
         finally:
             if root.exists():
                 await asyncio.to_thread(shutil.rmtree, root)
+            if clear_record:
+                await clear_record(sender)
 
 
 @asynccontextmanager
-async def linked_account(sender, user):
+async def account(sender, prompt=None):
     from config import API_ID, API_HASH
     from devgagan.core.mongo import db
     async with user_lock(sender):
         root = user_path(sender)
-        record = await db.get_data(sender)
-        if not root.is_dir() or not record or not record.get("session"):
-            raise RuntimeError("No personal login")
-        me = user.me or await user.get_me()
-        if me.is_bot:
-            raise RuntimeError("Expected a user account")
+        if not prompt:
+            record = await db.get_data(sender)
+            if not root.is_dir() or not record or record.get("session") != "tdlib":
+                raise RuntimeError("Please /login first")
         instance = TDClient()
+        if prompt:
+            authenticating.add(sender)
         try:
-            await instance.authorize(API_ID, API_HASH, root, expected_id=me.id)
+            await instance.authorize(API_ID, API_HASH, root, expected_id=sender, prompt=prompt)
+            if prompt:
+                await db.set_session(sender, "tdlib")
             yield instance
+        except BaseException:
+            if prompt:
+                try:
+                    await instance.close(logout=True)
+                finally:
+                    if root.exists():
+                        await asyncio.to_thread(shutil.rmtree, root)
+                    await db.clear_session_record(sender)
+            raise
         finally:
-            with suppress(Exception):
-                await instance.close()
+            authenticating.discard(sender)
+            await instance.close()
 
 
-async def _transfer(td, media, kind, filename, progress, args, remote=None):
+async def _transfer(td, media, kind, filename, progress, args, remote):
     default = {"photo": "photo.jpg", "video": "video.mp4", "audio": "audio.mp3",
                "animation": "animation.mp4"}.get(kind, "document")
     name = Path(filename or getattr(media, "file_name", None) or default).name
@@ -272,23 +331,60 @@ async def _transfer(td, media, kind, filename, progress, args, remote=None):
         raise
 
 
-async def download_media(bot, user, msg, filename, progress, args, bot_message=None, sender=None):
-    """Use account-specific references. Never submit a user's file ID to the bot."""
-    if os.getenv("MEEN_DOWNLOAD_BACKEND", "tdlib").lower() == "tdlib":
-        try:
-            kind = msg.media.value
-            if kind in ("video", "audio", "document", "photo", "animation"):
-                source = getattr(msg, kind)
-                if sender and int(sender) > 0 and user_path(sender).is_dir():
-                    async with linked_account(int(sender), user) as td:
-                        remote = await td.channel_file(msg, kind, source)
-                        return await _transfer(td, source, kind, filename, progress, args, remote)
-                if bot_message is None:
-                    bot_message = await bot.get_messages(msg.chat.id, msg.id)
-                media = getattr(bot_message, kind, None)
-                if media and media.file_unique_id and media.file_unique_id == source.file_unique_id:
-                    return await _transfer(await client(), media, kind, filename, progress, args)
-        except Exception as exc:
-            log.warning("TDLib unavailable (%s), using Pyrogram", type(exc).__name__)
-    options = {"file_name": filename} if filename else {}
-    return await user.download_media(msg, progress=progress, progress_args=args, **options)
+def source_message(content, text):
+    """Select the file from the current client, keeping upload metadata."""
+    if content["@type"] == "messageText":
+        return SimpleNamespace(kind="text", text=text)
+    for kind in ("video", "document", "audio", "photo", "animation",
+                 "voice_note", "video_note", "sticker"):
+        obj = content.get(kind)
+        if obj:
+            break
+    else:
+        raise ValueError("Unsupported message type")
+    if kind == "photo":
+        remote = max(obj["sizes"], key=lambda s: s["width"] * s["height"])["photo"]
+    else:
+        remote = obj[kind.removesuffix("_note")]
+    defaults = {"photo": "photo.jpg", "video": "video.mp4", "audio": "audio.mp3",
+                "animation": "animation.mp4", "voice_note": "voice.ogg",
+                "video_note": "video_note.mp4", "sticker": "sticker.webp"}
+    file = SimpleNamespace(remote=remote, file_size=remote["size"],
+                           file_name=obj.get("file_name") or defaults.get(kind, "document"))
+    return SimpleNamespace(kind=kind, file=file, caption=text, metadata=obj)
+
+
+def parse_link(url, sender):
+    parsed = urlsplit(url.strip())
+    if parsed.scheme == "tg" and parsed.netloc == "openmessage":
+        query = parse_qs(parsed.query)
+        if "user_id" in query:
+            value = query["user_id"][0]
+            peer = sender if value in ("me", "self") else int(value)
+        else:
+            peer = -abs(int(query["chat_id"][0]))
+        return peer, int(query["message_id"][0]), False
+    parts = url.split("t.me/", 1)[1].split("?")[0].strip("/").split("/")
+    if parts[0] == "s" and len(parts) > 2:
+        parts.pop(0)
+    story = len(parts) >= 3 and parts[-2] == "s"
+    if parts[0] == "c":
+        peer = -1000000000000 - abs(int(parts[1]))
+    elif parts[0] == "b":
+        peer = parts[1]
+    else:
+        peer = parts[0]
+    if len(parts) < (3 if parts[0] in ("b", "c") else 2):
+        raise ValueError("Missing message number")
+    if peer in ("me", "self"):
+        peer = sender
+    return peer, int(parts[-1]), story
+
+
+@asynccontextmanager
+async def source(sender, logged_in):
+    if logged_in:
+        async with account(sender) as instance:
+            yield instance
+    else:
+        yield await client()

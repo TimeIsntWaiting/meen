@@ -15,117 +15,164 @@ spec.loader.exec_module(td)
 
 class Downloads(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        self.bot = AsyncMock()
-        self.user = AsyncMock()
-        self.user.download_media.return_value = "fallback"
-        self.msg = Obj(media=Obj(value="video"), chat=Obj(id=-123), id=42,
-                       video=Obj(file_unique_id="same", file_id="user-id"))
-        self.media = Obj(file_unique_id="same", file_id="bot-id", file_size=4)
-        self.bot.get_messages.return_value = Obj(video=self.media)
         self.client = td.TDClient.__new__(td.TDClient)
-        self.client.locks = [asyncio.Lock() for _ in range(64)]
+        self.client.locks = [asyncio.Lock()]
         self.client.call = AsyncMock()
-        self.progress = AsyncMock()
-        env = patch.dict(td.os.environ, MEEN_DOWNLOAD_BACKEND="tdlib")
-        env.start()
-        self.addCleanup(env.stop)
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+        self.video = {"@type": "messageVideo", "video": {
+            "file_name": "../film.mp4", "width": 200, "height": 150,
+            "video": {"id": 7, "size": 4}, "thumbnail": {"file": {"id": 9, "size": 1}}},
+            "caption": {"text": "hello"}}
+        self.msg = td.source_message(self.video, "hello")
 
-    async def run_download(self):
-        with patch.object(td, "client", return_value=self.client):
-            return await td.download_media(self.bot, self.user, self.msg,
-                                           "../test.mp4", self.progress, ())
+    def test_links(self):
+        for url, peer in [
+            ("https://t.me/news/42?single", "news"),
+            ("https://t.me/c/1234567890/5/42", -1001234567890),
+            ("https://t.me/b/example/42", "example"),
+            ("tg://openmessage?chat_id=55&message_id=42", -55),
+            ("tg://openmessage?user_id=44&message_id=42", 44),
+            ("tg://openmessage?user_id=me&message_id=42", 10),
+            ("https://t.me/me/42", 10),
+        ]:
+            self.assertEqual(td.parse_link(url, 10), (peer, 42, False))
+        self.assertEqual(td.parse_link("https://t.me/news/s/3", 10), ("news", 3, True))
+
+    async def test_message_and_batch_offset(self):
+        self.client.call.side_effect = [{"id": -1001234567890}, {
+            "chat_id": -1001234567890, "id": 44 << 20, "content": self.video}]
+        peer = await self.client.resolve("news")
+        msg = await self.client.message(peer, 42 + 2)
+        self.client.call.assert_awaited_with("getMessage", chat_id=peer, message_id=44 << 20)
+        self.assertEqual(msg.caption, "hello")
+        self.assertEqual(msg.metadata["thumbnail"]["file"]["id"], 9)
+
+    async def test_wrong_peer(self):
+        self.client.call.return_value = {"chat_id": 9, "id": 42 << 20}
+        with self.assertRaises(ValueError):
+            await self.client.message(10, 42)
+
+    def test_media(self):
+        photo = {"sizes": [{"width": i, "height": i, "photo": {"id": i, "size": i}}
+                           for i in (4, 2)]}
+        self.assertEqual(td.source_message({"@type": "messagePhoto", "photo": photo},
+                                           "").file.remote["id"], 4)
+        for kind in ("voice_note", "video_note", "animation", "audio", "sticker", "document"):
+            data = {kind.removesuffix("_note"): {"size": 3}}
+            msg = td.source_message({"@type": "message", kind: data}, "")
+            self.assertEqual(msg.file.file_size, 3)
 
     async def test_success(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "cache"
-            path.write_bytes(b"data")
-            self.client.call.side_effect = [
-                {"id": 7}, {"size": 4, "local": {"path": str(path), "downloaded_size": 4,
-                                                "is_downloading_completed": True}}, {}]
-            result = Path(await self.run_download())
-            self.addCleanup(td.shutil.rmtree, result.parent)
-            self.assertEqual(result.name, "test.mp4")
-            self.assertEqual(result.read_bytes(), b"data")
-            self.assertEqual(self.client.call.await_args_list[0].kwargs["remote_file_id"], "bot-id")
-            self.progress.assert_awaited_once_with(4, 4)
-            self.client.call.assert_awaited_with("deleteFile", file_id=7)
-            self.user.download_media.assert_not_awaited()
-
-    async def test_mismatch(self):
-        self.media.file_unique_id = "changed"
-        self.assertEqual(await self.run_download(), "fallback")
-        self.client.call.assert_not_awaited()
-
-    async def test_private(self):
-        self.bot.get_messages.side_effect = PermissionError()
-        self.assertEqual(await self.run_download(), "fallback")
-        self.client.call.assert_not_awaited()
+        path = self.root / "cache"
+        path.write_bytes(b"data")
+        progress = AsyncMock()
+        self.client.call.side_effect = [
+            {"size": 4, "local": {"path": str(path), "downloaded_size": 4,
+                                  "is_downloading_completed": True}}, {}]
+        result = Path(await self.client.transfer(self.msg, progress=progress))
+        self.addCleanup(td.shutil.rmtree, result.parent)
+        self.assertEqual(result.name, "film.mp4")
+        self.assertEqual(result.read_bytes(), b"data")
+        progress.assert_awaited_once_with(4, 4)
+        self.client.call.assert_awaited_with("deleteFile", file_id=7)
 
     async def test_stopped(self):
         self.client.call.side_effect = [
-            {"id": 7}, {"local": {"downloaded_size": 0, "is_downloading_completed": False,
-                                  "is_downloading_active": False}}, {}, {}]
-        self.assertEqual(await self.run_download(), "fallback")
-        self.assertEqual(self.client.call.await_args_list[2].args[0], "cancelDownloadFile")
+            {"local": {"downloaded_size": 0, "is_downloading_completed": False,
+                       "is_downloading_active": False}}, {}, {}]
+        with self.assertRaises(TimeoutError):
+            await self.client.transfer(self.msg)
+        self.assertEqual(self.client.call.await_args_list[1].args[0], "cancelDownloadFile")
 
     async def test_cancel(self):
-        self.client.call.side_effect = [{"id": 7}, asyncio.CancelledError(), {}, {}]
+        self.client.call.side_effect = [asyncio.CancelledError(), {}, {}]
         with self.assertRaises(asyncio.CancelledError):
-            await self.run_download()
-        self.user.download_media.assert_not_awaited()
+            await self.client.transfer(self.msg)
+        self.client.call.assert_awaited_with("deleteFile", file_id=7)
 
-    async def test_disabled(self):
-        with patch.dict(td.os.environ, MEEN_DOWNLOAD_BACKEND="pyrogram"):
-            self.assertEqual(await self.run_download(), "fallback")
-            self.bot.get_messages.assert_not_awaited()
+    async def test_login(self):
+        prompt = AsyncMock()
+        self.client.call.side_effect = [
+            {"@type": "authorizationStateWaitPhoneNumber"}, {},
+            {"@type": "authorizationStateWaitOtherDeviceConfirmation", "link": "tg://login?token=test"},
+            {"@type": "authorizationStateReady"}, {"id": 10}]
+        await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
+        self.client.call.assert_any_await("requestQrCodeAuthentication", other_user_ids=[])
+        prompt.assert_awaited_once_with("tg://login?token=test")
 
-    async def test_private_channel_uses_linked_user(self):
-        self.msg.chat.id = -1001234567890
-        self.msg.video.file_size = 4
-        native = {"id": 71, "remote": {"unique_id": "same"}}
-        post = {"chat_id": self.msg.chat.id, "content": {"video": {"video": native}}}
-        self.client.call.side_effect = [{"message": None}, {}, {"message": post}]
-        with patch.object(td, "user_path") as path, patch.object(td, "linked_account") as linked, \
-                patch.object(td, "_transfer", return_value="private") as transfer:
-            path.return_value.is_dir.return_value = True
-            linked.return_value.__aenter__.return_value = self.client
-            result = await td.download_media(self.bot, self.user, self.msg, "film.mp4",
-                                             self.progress, (), sender=123)
-            self.assertEqual(result, "private")
-            linked.assert_called_once_with(123, self.user)
-            transfer.assert_awaited_once_with(self.client, self.msg.video, "video", "film.mp4",
-                                              self.progress, (), native)
-            self.bot.get_messages.assert_not_awaited()
-            self.assertEqual(self.client.call.await_args_list[0].kwargs["url"],
-                             "https://t.me/c/1234567890/42")
+    async def test_no_password_prompt(self):
+        prompt = AsyncMock()
+        self.client.call.return_value = {"@type": "authorizationStateWaitPassword"}
+        with self.assertRaises(PermissionError):
+            await self.client.authorize(1, "hash", self.root, expected_id=10, prompt=prompt)
+        prompt.assert_not_awaited()
 
-    async def test_different_account_is_rejected(self):
-        self.client.call.side_effect = [{"@type": "authorizationStateReady"}, {"id": 777}]
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(RuntimeError, "account mismatch"):
-                await self.client.authorize(1, "hash", Path(tmp), expected_id=999)
-
-    async def test_channel_changed_file(self):
-        self.msg.chat.id = -1001234567890
-        changed = {"remote": {"unique_id": "other"}}
-        self.client.call.return_value = {"message": {
-            "chat_id": self.msg.chat.id, "content": {"video": {"video": changed}}}}
-        with self.assertRaisesRegex(ValueError, "file changed"):
-            await self.client.channel_file(self.msg, "video", self.msg.video)
-
-    async def test_expired_session_never_prompts_in_bot(self):
+    async def test_expired_session_never_prompts(self):
         self.client.call.return_value = {"@type": "authorizationStateWaitPhoneNumber"}
-        with tempfile.TemporaryDirectory() as tmp:
-            with self.assertRaisesRegex(RuntimeError, "No authorized TDLib"):
-                await self.client.authorize(1, "hash", Path(tmp), expected_id=123)
+        with self.assertRaises(RuntimeError):
+            await self.client.authorize(1, "hash", self.root, expected_id=10)
 
-    async def test_private_without_link_uses_current_login(self):
-        self.bot.get_messages.return_value = None
-        with patch.object(td, "user_path") as path, patch.object(td, "linked_account") as linked:
-            path.return_value.is_dir.return_value = False
-            result = await td.download_media(self.bot, self.user, self.msg, "video.mp4",
-                                             self.progress, (), sender=123)
-            self.assertEqual(result, "fallback")
-            self.user.download_media.assert_awaited_once_with(
-                self.msg, file_name="video.mp4", progress=self.progress, progress_args=())
-            linked.assert_not_called()
+    async def test_wrong_account(self):
+        self.client.call.side_effect = [{"@type": "authorizationStateReady"}, {"id": 11}]
+        with self.assertRaisesRegex(RuntimeError, "mismatch"):
+            await self.client.authorize(1, "hash", self.root, expected_id=10)
+
+    async def test_sessions(self):
+        config = Obj(API_ID=1, API_HASH="hash")
+        db = AsyncMock()
+        db.get_data.return_value = {"session": "tdlib"}
+        modules = {"config": config, "devgagan.core.mongo": Obj(db=db)}
+        with patch.dict("sys.modules", modules), patch.object(Path, "home", return_value=self.root), \
+                patch.object(td, "TDClient", return_value=AsyncMock()) as factory:
+            td.user_path(10).mkdir(parents=True)
+            td.user_path(11).mkdir()
+            async with td.account(10, AsyncMock()):
+                pass
+            db.set_session.assert_awaited_once_with(10, "tdlib")
+            async with td.account(10):
+                factory.return_value.authorize.assert_awaited_with(
+                    1, "hash", td.user_path(10), expected_id=10, prompt=None)
+            await td.unlink_user(10)
+            factory.return_value.close.assert_awaited_with(logout=True)
+            self.assertFalse(td.user_path(10).exists())
+            self.assertTrue(td.user_path(11).exists())
+
+    async def test_native_start_and_reopen(self):
+        try:
+            import tdjson
+        except ImportError:
+            self.skipTest("Install tdjson for native tests")
+        for _ in range(2):
+            client = td.TDClient()
+            try:
+                with self.assertRaisesRegex(RuntimeError, "No authorized"):
+                    await client.authorize(12345, "a" * 32, self.root)
+            finally:
+                await client.close()
+            self.assertTrue(client.closed.is_set())
+
+    async def test_login_cancel_removes_partial_session(self):
+        db = AsyncMock()
+        modules = {"config": Obj(API_ID=1, API_HASH="hash"), "devgagan.core.mongo": Obj(db=db)}
+        instance = AsyncMock()
+        instance.authorize.side_effect = asyncio.CancelledError()
+        with patch.dict("sys.modules", modules), patch.object(Path, "home", return_value=self.root), \
+                patch.object(td, "TDClient", return_value=instance):
+            td.user_path(10).mkdir(parents=True)
+            with self.assertRaises(asyncio.CancelledError):
+                async with td.account(10, AsyncMock()):
+                    self.fail("cancelled login must not yield a client")
+            instance.close.assert_any_await(logout=True)
+            db.clear_session_record.assert_awaited_once_with(10)
+            db.set_session.assert_not_awaited()
+            self.assertNotIn(10, td.authenticating)
+            self.assertFalse(td.user_path(10).exists())
+
+    async def test_archived_chat(self):
+        self.client.call.side_effect = [RuntimeError(), RuntimeError(), RuntimeError(),
+                                        {}, {"id": -55}]
+        self.assertEqual(await self.client.resolve(-55), -55)
+        self.client.call.assert_any_await("loadChats", limit=100,
+                                          chat_list={"@type": "chatListArchive"})

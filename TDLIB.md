@@ -1,12 +1,57 @@
 # Telegram downloads
 
-Use /login in your private chat with Meen. No separate setup is required.
-The active Pyrogram account reads private channels it has access to.
+Use /login or /session privately on a second screen. In Telegram on your
+phone, choose Settings → Devices → Link Desktop Device and scan the QR code.
+The code refreshes during the two-minute login window. Only authorize a trusted
+deployment. This gives the bot access to your Telegram account, and the upload
+pipeline copies results to LOG_GROUP. Never send login codes or passwords.
+If Telegram requests a two-step password, the bot stops. Keep 2FA enabled.
+Use /logout to remove the local session and request revocation.
+Check Telegram Settings → Devices for any remaining sessions, especially after
+a failed logout or a migration from Pyrogram.
 
-When an existing TDLib user session matches the logged-in account, Meen can use
-it for media downloads. Otherwise Meen tries TDLib for files visible to the bot.
-Private files available only to the logged-in user download through Pyrogram
-unless there is a matching TDLib session. A Pyrogram login does not create a
-TDLib session. Use /logout to remove the login and any linked user session.
+Public posts accessible to the bot work without signing in. For other sources,
+sign in with the same account you use to message the bot. Send a link directly
+or use it as the starting message for /batch. Examples include
 
-Uploads, stories, direct copies and thumbnails retain their existing paths.
+- Public post — https://t.me/example/42
+- Private channel or supergroup — https://t.me/c/1234567890/42
+- Basic group — tg://openmessage?chat_id=12345&message_id=42
+- Personal chat — tg://openmessage?user_id=12345&message_id=42
+- Saved Messages — tg://openmessage?user_id=me&message_id=42
+
+Use the message ID from the signed-in account. The account must have access
+to the source. Message IDs may have gaps.
+
+## Upload options
+
+Under /settings → Upload Method, select Pyrogram (default), ShuklaLib
+(Telethon) or TDLib. TDLib uses the bot token for uploads. The bot must have
+permission to post in both the destination and LOG_GROUP. Larger files still
+use the existing premium or split-file path. A rate limit on a TDLib send
+stops the batch. Check delivery before manually retrying an interrupted send.
+
+Forced subscription is removed. No CHANNEL_ID is needed.
+Review [Telegram Bot Developer Terms](https://telegram.org/tos/bot-developers)
+and [API guidance](https://core.telegram.org/api/obtaining_api_id).
+Use your own API ID and send only authorized content to consenting recipients.
+
+## Deployment
+
+Use a clean install of requirements.txt. The tdjson wheel runs in the bot
+process. Keep ~/.local/share/meen on private persistent storage across restarts
+and redeployments. Each user has a separate users/<Telegram ID> directory.
+Only one bot process should open these databases. MongoDB stores the tdlib
+marker in the existing session field. It cannot restore a lost TDLib database.
+
+Pyrogram session strings and DEFAULT_SESSION are no longer download credentials.
+Existing users must run /login again. Successful login replaces the old MongoDB
+value. The optional STRING for premium uploads and ShuklaLib uploads are unchanged.
+
+## Verification
+
+Run python -m unittest discover -s tests -v with requirements installed.
+Before deployment, use a test bot, a private log group and consenting accounts.
+Verify QR approval and refusal of password prompts, restart and download from each source above.
+Check a batch, renamed video, caption, original and custom thumbnails, all three upload methods
+for delivery and log copy. Log out one account and verify the other still works.
