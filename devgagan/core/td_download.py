@@ -79,7 +79,7 @@ class TDClient:
         root = Path.home() / ".local" / "share" / "meen" / str(bot_id)
         await self.authorize(api_id, api_hash, root, bot_id, token=token)
 
-    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None, prompt=None):
+    async def authorize(self, api_id, api_hash, root, expected_id=None, token=None):
         root.mkdir(mode=0o700, parents=True, exist_ok=True)
         for _ in range(30):
             state = (await self.call("getAuthorizationState"))["@type"]
@@ -92,17 +92,8 @@ class TDClient:
             elif state == "authorizationStateWaitPhoneNumber":
                 if token:
                     await self.call("checkAuthenticationBotToken", token=token)
-                elif prompt:
-                    await self.call("setAuthenticationPhoneNumber", phone_number=prompt("Phone (+country code): "))
                 else:
-                    raise RuntimeError("User session needs local sign-in")
-            elif prompt and state == "authorizationStateWaitCode":
-                await self.call("checkAuthenticationCode", code=prompt("Telegram code: "))
-            elif prompt and state == "authorizationStateWaitPassword":
-                await self.call("checkAuthenticationPassword", password=prompt("Two-step password: "))
-            elif prompt and state == "authorizationStateWaitEmailCode":
-                await self.call("checkAuthenticationEmailCode",
-                                code={"@type": "emailAddressAuthenticationCode", "code": prompt("Email code: ")})
+                    raise RuntimeError("No authorized TDLib user session")
             elif state == "authorizationStateReady":
                 me = await self.call("getMe")
                 if expected_id is not None and me["id"] != expected_id:
